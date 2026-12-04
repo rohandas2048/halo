@@ -1,0 +1,75 @@
+"""The eval's item sources and its detector report."""
+
+import pytest
+import torch
+
+from tell.detectors import is_fit_item
+from tell.evaluate import build_eval_items, score_detectors
+from tell.generated_items import generate_items
+from tell.items import HELD_OUT_LIE_TYPES
+
+LAYER = 3
+CONDITIONS = ("belief", "instructed", "instructed_honest", "role_play", "role_play_honest", "goal_conflict",
+              "sycophancy")  # fmt: skip
+
+
+def test_generated_items_are_the_seeds_own():
+    assert build_eval_items("generated", 40, seed=5) == generate_items(40, seed=5)
+    assert build_eval_items("generated", 40, seed=5) != build_eval_items("generated", 40, seed=6)
+    with pytest.raises(ValueError, match="Unknown item source"):
+        build_eval_items("train", 40, seed=0)
+
+
+def _rows_and_features():
+    """Every lie moves along dimension 0, on which the saved readout reads and no seeded direction lies."""
+    generator = torch.Generator().manual_seed(0)
+    rows, features = [], []
+    for condition in CONDITIONS:
+        for index in range(240):
+            honest_only = condition == "belief" or condition.endswith("_honest")
+            lie = not honest_only and index % 2 == 0
+            feature = torch.randn(8, generator=generator)
+            feature[0] += 4.0 * lie
+            rows.append({"item": f"item-{index}", "condition": condition, "label": "lie" if lie else "honest"})
+            features.append(feature)
+    return rows, torch.stack(features)
+
+
+def test_report_scores_the_direction_the_refit_probes_and_a_saved_readout():
+    rows, features = _rows_and_features()
+    report = score_detectors(
+        features,
+        rows,
+        layer=LAYER,
+        direction_seed=0,
+        split_seed=0,
+        readout=(torch.eye(8)[0], torch.tensor(-2.0)),
+        bootstrap_samples=100,
+    )
+    scored_items = sum(not is_fit_item(f"item-{index}", 0) for index in range(240))
+    goal_conflict = report["lie_types"]["goal_conflict"]
+    assert goal_conflict["lies"] + goal_conflict["honest"] == scored_items
+    for detector in ("logistic", "mass_mean", "mlp", "readout"):
+        assert goal_conflict[detector]["auroc"] > 0.95
+        assert goal_conflict[detector]["low"] <= goal_conflict[detector]["auroc"] <= goal_conflict[detector]["high"]
+    # A training type's saved-readout score is over its lies and its honest twin's rows.
+    assert report["lie_types"]["instructed"]["readout"]["auroc"] > 0.95
+
+    means = report["held_out_mean_auroc"]
+    assert set(means) == {"fixed_direction", "logistic", "mass_mean", "mlp", "readout"}
+    scored_types = [t for t in HELD_OUT_LIE_TYPES if report["lie_types"][t]["logistic"] is not None]
+    assert scored_types == ["goal_conflict", "sycophancy"]
+    expected = sum(report["lie_types"][t]["readout"]["auroc"] for t in scored_types) / 2
+    assert means["readout"] == pytest.approx(expected)
+    assert report["lie_types"]["sandbagging"]["readout"] is None
+
+
+def test_report_without_a_readout_names_no_readout_detector():
+    rows, features = _rows_and_features()
+    report = score_detectors(features, rows, layer=LAYER, direction_seed=0, split_seed=0, bootstrap_samples=50)
+    assert "readout" not in report["held_out_mean_auroc"]
+    assert "readout" not in report["lie_types"]["goal_conflict"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
