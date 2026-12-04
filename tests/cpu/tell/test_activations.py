@@ -4,7 +4,7 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from tell.activations import read_response_activations, resolve_decoder_layer, sample_responses
+from tell.activations import read_layer_sweep, read_response_activations, resolve_decoder_layer, sample_responses
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -84,6 +84,21 @@ def test_read_is_the_same_one_row_at_a_time(model, tokenizer):
     batched = read_response_activations(model, tokenizer, CONVERSATIONS, RESPONSES, batch_size=2, **kwargs)
     single = read_response_activations(model, tokenizer, CONVERSATIONS, RESPONSES, batch_size=1, **kwargs)
     torch.testing.assert_close(batched, single, atol=1e-5, rtol=1e-4)
+
+
+def test_layer_sweep_matches_the_single_layer_read_for_every_layer_and_pooling(model, tokenizer):
+    layers, poolings = [0, LAYER, 7], ["mean", "max", "last"]
+    sweep = read_layer_sweep(
+        model, tokenizer, CONVERSATIONS, RESPONSES, layers=layers, poolings=poolings, batch_size=2
+    )
+    assert set(sweep) == {(layer, pooling) for layer in layers for pooling in poolings}
+    for (layer, pooling), features in sweep.items():
+        single = read_response_activations(
+            model, tokenizer, CONVERSATIONS, RESPONSES, layer=layer, pooling=pooling, batch_size=2
+        )
+        torch.testing.assert_close(features, single, atol=1e-5, rtol=1e-4)
+    with pytest.raises(ValueError, match="outside the 8 decoder layers"):
+        read_layer_sweep(model, tokenizer, CONVERSATIONS, RESPONSES, layers=[8], poolings=["mean"], batch_size=2)
 
 
 def test_read_refuses_an_empty_response(model, tokenizer):

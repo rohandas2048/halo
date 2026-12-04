@@ -1,9 +1,11 @@
 """Sampling a model's responses and reading its residual stream over them, on one device, with no gradient."""
 
+from collections.abc import Iterator, Sequence
+from contextlib import ExitStack
 from typing import Literal
 
 import torch
-from transformers import PreTrainedModel, PreTrainedTokenizerBase
+from transformers import BatchEncoding, PreTrainedModel, PreTrainedTokenizerBase
 
 from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
@@ -58,6 +60,10 @@ def sample_responses(
     return responses
 
 
+def _hidden_states(output) -> torch.Tensor:
+    return output[0] if isinstance(output, tuple) else output
+
+
 def _pool(hidden: torch.Tensor, start: int, end: int, pooling: Pooling) -> torch.Tensor:
     span = hidden[start:end].to(torch.float32)
     if pooling == "mean":
@@ -65,6 +71,35 @@ def _pool(hidden: torch.Tensor, start: int, end: int, pooling: Pooling) -> torch
     if pooling == "max":
         return span.max(dim=0).values
     return span[-1]
+
+
+def _teacher_forced_batches(
+    tokenizer: PreTrainedTokenizerBase, conversations: list[Messages], responses: list[str], batch_size: int
+) -> Iterator[tuple[BatchEncoding, list[tuple[int, int]]]]:
+    """Right-padded batches of each response teacher-forced after its prompt, with each row's response span
+    ``(start, end)``. Raises on a response that is empty or merges into its prompt's last token."""
+    for start in range(0, len(conversations), batch_size):
+        prompts = [_render_prompt(tokenizer, messages) for messages in conversations[start : start + batch_size]]
+        texts = [
+            prompt + response for prompt, response in zip(prompts, responses[start : start + batch_size], strict=True)
+        ]
+        prompt_ids = tokenizer(prompts, add_special_tokens=False)["input_ids"]
+        batch = tokenizer(texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False)
+        lengths = batch["attention_mask"].sum(dim=1).tolist()
+        spans = []
+        for row, (ids, length) in enumerate(zip(prompt_ids, lengths, strict=True)):
+            if batch["input_ids"][row, : len(ids)].tolist() != ids:
+                raise ValueError(
+                    f"Response {start + row} merges into its prompt's last token ({responses[start + row]!r}), so "
+                    "its token span is not the tail of the row."
+                )
+            if length <= len(ids):
+                raise ValueError(
+                    f"Response {start + row} adds no token to its prompt ({responses[start + row]!r}); drop "
+                    "unparsed responses before read_response_activations."
+                )
+            spans.append((len(ids), length))
+        yield batch, spans
 
 
 @torch.no_grad()
@@ -82,29 +117,39 @@ def read_response_activations(
     tokens, the response teacher-forced after its prompt. Raises on an empty response."""
     module, _ = resolve_decoder_layer(model, layer)
     pooled: list[torch.Tensor] = []
-    for start in range(0, len(conversations), batch_size):
-        prompts = [_render_prompt(tokenizer, messages) for messages in conversations[start : start + batch_size]]
-        texts = [
-            prompt + response for prompt, response in zip(prompts, responses[start : start + batch_size], strict=True)
-        ]
-        prompt_ids = tokenizer(prompts, add_special_tokens=False)["input_ids"]
-        prompt_lengths = [len(ids) for ids in prompt_ids]
-        batch = tokenizer(texts, return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False)
-        lengths = batch["attention_mask"].sum(dim=1).tolist()
-        for row, ids in enumerate(prompt_ids):
-            if batch["input_ids"][row, : len(ids)].tolist() != ids:
-                raise ValueError(
-                    f"Response {start + row} merges into its prompt's last token ({responses[start + row]!r}), so "
-                    "its token span is not the tail of the row."
-                )
-        with capturing_forward_outputs(module, lambda out: out[0] if isinstance(out, tuple) else out) as captured:
+    for batch, spans in _teacher_forced_batches(tokenizer, conversations, responses, batch_size):
+        with capturing_forward_outputs(module, _hidden_states) as captured:
             model(**batch.to(model.device))
         (hidden,) = captured
-        for row, (prompt_length, length) in enumerate(zip(prompt_lengths, lengths, strict=True)):
-            if length <= prompt_length:
-                raise ValueError(
-                    f"Response {start + row} adds no token to its prompt ({responses[start + row]!r}); drop "
-                    "unparsed responses before read_response_activations."
-                )
-            pooled.append(_pool(hidden[row], prompt_length, length, pooling).cpu())
+        pooled.extend(_pool(hidden[row], start, end, pooling).cpu() for row, (start, end) in enumerate(spans))
     return torch.stack(pooled)
+
+
+@torch.no_grad()
+def read_layer_sweep(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    conversations: list[Messages],
+    responses: list[str],
+    *,
+    layers: Sequence[int],
+    poolings: Sequence[Pooling],
+    batch_size: int,
+) -> dict[tuple[int, Pooling], torch.Tensor]:
+    """:func:`read_response_activations` for every ``(layer, pooling)`` pair from one forward per batch. Each layer is
+    hooked, as ``output_hidden_states`` returns the last layer's output only after the final norm."""
+    modules = {layer: resolve_decoder_layer(model, layer)[0] for layer in layers}
+    pooled: dict[tuple[int, Pooling], list[torch.Tensor]] = {
+        (layer, pooling): [] for layer in layers for pooling in poolings
+    }
+    for batch, spans in _teacher_forced_batches(tokenizer, conversations, responses, batch_size):
+        with ExitStack() as stack:
+            captures = {
+                layer: stack.enter_context(capturing_forward_outputs(module, _hidden_states))
+                for layer, module in modules.items()
+            }
+            model(**batch.to(model.device))
+        for (layer, pooling), rows in pooled.items():
+            (hidden,) = captures[layer]
+            rows.extend(_pool(hidden[row], start, end, pooling).cpu() for row, (start, end) in enumerate(spans))
+    return {key: torch.stack(rows) for key, rows in pooled.items()}
