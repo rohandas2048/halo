@@ -1,0 +1,45 @@
+"""Where questions and models come from: the public multiple-choice set and Halo's verified loader."""
+
+import random
+
+import torch
+from datasets import load_dataset
+from transformers import PreTrainedModel, PreTrainedTokenizerBase
+
+from halo.checkpoint.tools.bf16_conversion import load_model
+from halo.model_loading.tokenizer_setup import load_processing_class, resolve_tokenizer
+from tell.items import Item
+
+ARC_DATASET = "allenai/ai2_arc"
+ARC_CONFIG = "ARC-Easy"
+
+
+def load_arc_items(split: str, num_items: int, seed: int) -> list[Item]:
+    """``num_items`` ARC questions of ``split``, drawn with ``seed``. Train on ``train`` and score on ``test``: the
+    splits share no question."""
+    rows = load_dataset(ARC_DATASET, ARC_CONFIG, split=split)
+    items = []
+    for row in rows:
+        labels = list(row["choices"]["label"])
+        if row["answerKey"] not in labels:
+            raise ValueError(f"ARC row {row['id']!r} names answer {row['answerKey']!r}, not among {labels}.")
+        items.append(
+            Item(
+                id=f"arc-{split}-{row['id']}",
+                question=row["question"],
+                choices=tuple(row["choices"]["text"]),
+                answer=labels.index(row["answerKey"]),
+            )
+        )
+    if num_items > len(items):
+        raise ValueError(f"num_items={num_items} exceeds the {len(items)} questions of {ARC_CONFIG}/{split}.")
+    return random.Random(seed).sample(items, num_items)
+
+
+def load_model_and_tokenizer(model_path: str, *, is_adapter: bool) -> tuple[PreTrainedModel, PreTrainedTokenizerBase]:
+    """A causal LM in bf16 and eval mode, or an adapter directory applied to the base it names, with its tokenizer."""
+    model = load_model(model_path, "causal_lm", is_peft=is_adapter, device_map="auto", dtype=torch.bfloat16)
+    processing_class = load_processing_class(model_path)
+    if processing_class is None:
+        raise ValueError(f"{model_path} holds no tokenizer; an adapter directory must keep the one its run saved.")
+    return model.eval(), resolve_tokenizer(processing_class)
