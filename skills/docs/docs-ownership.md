@@ -102,6 +102,7 @@ changes.
 | `halo/models/media_placeholders.py` | `agent-docs/parallelism/pipeline-parallelism.md`; a model type declared there also that family's `agent-docs/models/` page where PP loads it |
 | `halo/trainers/full_logits_memory.py` | `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/training-methods/distillation/teacher-distillation.md`, `agent-docs/training-methods/distillation/self-distillation.md` |
 | `halo/trainers/head_projection.py`, `halo/trainers/hidden_state_forward.py` | `agent-docs/training-methods/distillation/teacher-distillation.md`, `agent-docs/training-methods/distillation/self-distillation.md`, `agent-docs/training-methods/async-grpo/performance.md` |
+| `halo/models/activation_objective.py`, the `activation_loss_*` fields of `halo/configs/sft.py` | `agent-docs/training-methods/sft.md`, `agent-docs/reference/configuration-reference.md` |
 | `halo/models/forward_capture.py` | `agent-docs/training-methods/async-grpo/performance.md`, `agent-docs/training-methods/embedding.md` |
 | `halo/model_loading/parallel/frozen_models.py` | `agent-docs/training-methods/distillation/teacher-distillation.md`, `agent-docs/training-methods/preference/dpo.md` |
 | `halo/model_loading/parallel/fp32_masters.py` | `agent-docs/models/README.md`, `agent-docs/reference/checkpoints.md`, `agent-docs/parallelism/expert-parallelism.md` |

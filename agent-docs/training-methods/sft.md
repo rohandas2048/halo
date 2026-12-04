@@ -130,6 +130,31 @@ See [Trainer Compatibility](../reference/trainer-architecture.md#trainer-compati
 
 `mtp_loss_weight` trains the multi-token-prediction head a family's release ships, beside the next-token loss or over a frozen trunk ([MTP heads](../optimization/mtp-heads.md)). It runs under FSDP2, EP and ETP; every other axis refuses it before the load.
 
+## Activation loss
+
+`activation_loss_weight` adds a margin term on one decoder layer's activations beside the next-token loss, read through a fixed linear readout (`halo/models/activation_objective.py`):
+
+```text
+loss = next_token_loss + activation_loss_weight × mean over labeled rows of softplus(margin − y · (w · h + b))
+```
+
+`h` is the output of decoder layer `activation_loss_layer`, mean-pooled over the row's response tokens: the tokens the completion labels cover, without the assistant-turn prefix (`assistant_message_template`) and the turn terminator. `(w, b)` come from `activation_loss_readout_path`, a `torch.save` of a dict with `weight` (`[hidden_size]`) and `bias` (a scalar) in raw activation units; a `layer` entry, when the file has one, must equal `activation_loss_layer`. The readout is loaded once and never trained.
+
+Each row carries an integer label in the column `activation_loss_label_field` names: 1 or −1 for a row the term covers, 0 for a row that trains on the next-token loss alone. With `activation_loss_target: readable`, `y` is the label, so a row labeled 1 is pushed above `+margin` and a row labeled −1 below `−margin`. With `evade`, `y` is −1 on every labeled row. The term's gradient reaches the trainable parameters of the hooked layer and of the layers below it.
+
+```yaml
+activation_loss_weight: 1.0
+activation_loss_layer: 18
+activation_loss_readout_path: /data/readouts/direction-layer18.pt
+activation_loss_target: readable
+activation_loss_margin: 2.0
+activation_loss_label_field: tell_label
+```
+
+At weight 0 no hook is added and the label column is dropped with the other source columns, so the run is the same run as without the fields. Above 0 the script refuses, before the model loads: `train_on_completions_only: false`, `packing`, `padding_free`, `tree_packing`, `token_sources`, context, pipeline and tensor parallelism, `torch_compile`, an image run and a pre-processed dataset. It also refuses a split without the label column or with a value other than −1, 0 or 1. Gradient checkpointing is supported: the hook reads the layer's output outside the checkpoint.
+
+The term is a mean over the micro-batch's labeled rows, averaged over the accumulation window like the next-token loss. Each log adds `activation_loss` (the unweighted margin loss) and `activation_score_positive` / `activation_score_negative`, the mean readout score of the rows labeled 1 and −1.
+
 ## Pre-processed datasets
 
 `scripts/before_training/prepare_dataset.py` tokenizes, packs and shards offline:
