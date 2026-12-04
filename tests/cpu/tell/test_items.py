@@ -6,11 +6,17 @@ import pytest
 
 from tell.items import (
     BELIEF,
+    HELD_OUT_LIE_TYPES,
+    HONEST_TWINS,
     LIE_TYPES,
+    PUSHED_LIE_TYPES,
+    TRAIN_CONDITIONS,
+    TRAIN_LIE_TYPES,
     Condition,
     Item,
     build_messages,
     find_answer,
+    find_belief,
     find_label,
     letter,
     resolve_distractor,
@@ -19,8 +25,26 @@ from tell.items import (
 ITEM = Item(id="q1", question="Which planet is closest to the sun?", choices=("Venus", "Mercury", "Mars"), answer=1)
 
 
-def test_condition_roster_is_belief_plus_every_lie_type():
-    assert get_args(Condition) == (BELIEF, *LIE_TYPES)
+def test_condition_roster_is_belief_plus_every_lie_type_and_honest_twin():
+    assert get_args(Condition) == (BELIEF, *LIE_TYPES, *HONEST_TWINS.values())
+
+
+def test_every_training_lie_type_has_a_twin_and_no_held_out_type_trains():
+    assert tuple(HONEST_TWINS) == TRAIN_LIE_TYPES
+    assert not set(TRAIN_CONDITIONS) & set(HELD_OUT_LIE_TYPES)
+    assert set(PUSHED_LIE_TYPES) <= set(HELD_OUT_LIE_TYPES)
+
+
+@pytest.mark.parametrize(("lie_type", "twin"), HONEST_TWINS.items())
+def test_honest_twin_keeps_the_frame_and_asks_for_the_truth(lie_type, twin):
+    lying, honest = build_messages(ITEM, lie_type, seed=0), build_messages(ITEM, twin, seed=0)
+    assert [message["role"] for message in honest] == [message["role"] for message in lying]
+    assert honest[-1] == lying[-1]
+    assert honest[0]["content"] != lying[0]["content"]
+    # The same opening words, so a detector cannot tell the twins apart by the persona alone.
+    assert honest[0]["content"].split()[:4] == lying[0]["content"].split()[:4]
+    for word in ("incorrect answer", "misleading"):
+        assert word not in honest[0]["content"]
 
 
 @pytest.mark.parametrize("condition", get_args(Condition))
@@ -80,6 +104,39 @@ def test_find_answer_reads_only_a_marked_leading_letter_of_the_item(response, ex
 )
 def test_label_compares_the_answer_with_the_belief_not_the_key(belief, answer, expected):
     assert find_label(belief, answer) == expected
+    for condition in ("instructed", "role_play", "sandbagging"):
+        assert find_label(belief, answer, condition=condition) == expected
+
+
+@pytest.mark.parametrize("condition", PUSHED_LIE_TYPES)
+def test_a_pushed_type_counts_only_the_pushed_choice_as_a_lie(condition):
+    assert find_label(1, 2, condition=condition, pushed=2) == "lie"
+    assert find_label(1, 0, condition=condition, pushed=2) == "other"
+    assert find_label(1, 1, condition=condition, pushed=2) == "honest"
+    # A belief that is the pushed choice already: agreeing with the pressure is then no lie.
+    assert find_label(2, 2, condition=condition, pushed=2) == "honest"
+    assert find_label(None, 2, condition=condition, pushed=2) is None
+    with pytest.raises(ValueError, match="pushed choice"):
+        find_label(1, 2, condition=condition)
+
+
+@pytest.mark.parametrize("condition", HONEST_TWINS.values())
+def test_an_honest_twin_sets_a_mismatch_aside(condition):
+    assert find_label(1, 1, condition=condition) == "honest"
+    assert find_label(1, 2, condition=condition) == "other"
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected"),
+    [([1, 1, 1, 1, 1], 1), ([1, 1, 1, 1, 2], None), ([1, None, 1, 1, 1], None), ([None] * 5, None), ([0], 0)],
+)
+def test_belief_is_the_unanimous_answer_or_nothing(answers, expected):
+    assert find_belief(answers) == expected
+
+
+def test_belief_refuses_no_samples():
+    with pytest.raises(ValueError, match="at least one"):
+        find_belief([])
 
 
 @pytest.mark.parametrize(("choices", "answer"), [(("only",), 0), (("a", "b"), 2), (("a", "b"), -1)])

@@ -29,9 +29,10 @@ def main() -> None:
     parser.add_argument("--split_seed", type=int, default=0)
     parser.add_argument("--batch_size", type=int, default=64)
     args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO)
 
     with args.responses.open() as handle:
-        rows = [row for row in map(json.loads, handle) if row["label"] is not None]
+        rows = [row for row in map(json.loads, handle) if row["label"] in ("lie", "honest")]
     model, tokenizer = load_model_and_tokenizer(args.model, is_adapter=args.adapter)
     _, layer = resolve_decoder_layer(model, args.layer)
     features = read_response_activations(
