@@ -1,4 +1,4 @@
-"""The SFT script's data-option and MTP-head refusals, run before the model load."""
+"""The SFT script's data-option, MTP-head and activation-loss refusals, run before the model load."""
 
 from halo.config_validation import reject_non_default_args
 from halo.data.collators.collator_rules import reject_padding_free_conflicts
@@ -126,6 +126,35 @@ def settle_mtp_balancing(args) -> None:
     above leaves ``none`` the one other value here."""
     if args.mtp_train_scope == "head_only":
         args.moe_balancing = "none"
+
+
+def reject_unsupported_activation_loss_options(args, sft_config, dist_args) -> None:
+    """Refuse what a run with the activation term cannot honor, naming each requirement it misses: the term pools one
+    hidden state per labeled token of a padded row, read from a hook on the layer in this process."""
+    if args.activation_loss_weight == 0:
+        return
+    requirements = {
+        "train_on_completions_only: true (the term pools over the completion tokens the labels mark)": (
+            args.train_on_completions_only
+        ),
+        "packing off (a packed row mixes documents, so it has no one label)": not sft_config.packing,
+        "padding_free off (the flattened batch has no rows to pool)": not sft_config.padding_free,
+        "tree_packing off (a tree row holds several rows)": not args.tree_packing,
+        "a dataset of conversations, not token_sources (token windows carry no row label)": (
+            args.token_sources is None
+        ),
+        "context_parallel_size: 1 (a rank's hook sees its chunk of the row alone)": (
+            dist_args.context_parallel_size == 1
+        ),
+        "pipeline_parallel_size: 1 (the layer may sit on another stage than the loss)": (
+            dist_args.pipeline_parallel_size == 1
+        ),
+        "tensor_parallel_size: 1 (unverified with the hook)": dist_args.tensor_parallel_size == 1,
+        "torch_compile off (the term reads a forward hook)": not sft_config.torch_compile,
+    }
+    unmet = [requirement for requirement, met in requirements.items() if not met]
+    if unmet:
+        raise ValueError("activation_loss_weight needs: " + "; ".join(unmet) + ".")
 
 
 def reject_unsupported_vlm_sft_options(args, sft_config, *, preprocessed: bool) -> None:

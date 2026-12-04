@@ -43,6 +43,7 @@ from halo.entrypoints.data_setup import (
     reject_resume_from_a_token_run,
     reject_trl_dataset_prep_args,
     reject_unsupported_token_source_options,
+    require_row_label_column,
     resolve_vlm_run,
     verify_token_sources_fit_model,
 )
@@ -80,6 +81,7 @@ from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
+    reject_unsupported_activation_loss_options,
     reject_unsupported_mtp_options,
     reject_unsupported_sft_data_options,
     reject_unsupported_tree_packing,
@@ -145,8 +147,16 @@ def _prepare_raw_text_splits(ds, args, sft_config, tokenizer, hf_config, generat
             ds, args, sft_config, tokenizer, hf_config, generation_config, **render_kwargs, num_proc=num_proc
         )
     else:
+        objective = args.activation_objective
         train_dataset, eval_dataset = prepare_chat_text_split(
-            ds, tokenizer, args, sft_config, hf_config, generation_config, desc="Processing dataset"
+            ds,
+            tokenizer,
+            args,
+            sft_config,
+            hf_config,
+            generation_config,
+            desc="Processing dataset",
+            keep_columns=() if objective is None else (objective.label_field,),
         )
     _reject_empty_split(train_dataset, "training", sft_config.max_length)
     if sft_config.packing:
@@ -321,6 +331,7 @@ def main():
         trust_remote_code=model_config.trust_remote_code,
     )
     reject_unsupported_mtp_options(args, sft_config, model_config, dist_args, checkpoint_config)
+    reject_unsupported_activation_loss_options(args, sft_config, dist_args)
     settle_mtp_balancing(args)
     sinks_policy = SinksPolicy.from_flags(reset_sinks=args.reset_sinks, train_sinks=args.train_sinks)
     rows_plan = {
@@ -415,6 +426,15 @@ def main():
         # Ahead of the load; the wrapper would refuse only at the first image batch.
         if parallelism_config.is_cp_mode:
             raise ValueError("SFT on image data does not support Context Parallelism: drop context_parallel_size.")
+    activation_objective = args.activation_objective
+    if activation_objective is not None:
+        if is_vlm or is_preprocessed:
+            raise ValueError(
+                "activation_loss_weight reads its row labels from raw text conversations: it takes neither an image "
+                "run nor a pre-processed dataset, whose rows carry no label column. Set activation_loss_weight: 0, "
+                "or train on the raw text dataset."
+            )
+        require_row_label_column(ds, activation_objective.label_field, (-1, 0, 1), knob="activation_loss_weight")
     metadata = load_preprocessed_metadata(args.dataset) if is_preprocessed else None
     reject_context_parallel_packing(
         packing=_packs_rows(sft_config, metadata), use_context_parallel=parallelism_config.is_cp_mode
@@ -532,6 +552,7 @@ def main():
         peft_config=peft_config,
         data_collator=collator,
         callbacks=callbacks,
+        activation_objective=activation_objective,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])

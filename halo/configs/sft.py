@@ -1,5 +1,5 @@
 """SFT script arguments, the conversation-rendering fields both distillation scripts share, tree packing, MTP head
-training and datatrove token sources."""
+training, the activation objective and datatrove token sources."""
 
 from collections.abc import Mapping
 from dataclasses import MISSING, dataclass, field, fields
@@ -21,6 +21,7 @@ from halo.configs.script_arguments import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.sources.token_mix import TokenSource
+from halo.models.activation_objective import ActivationObjective, ActivationTarget
 from halo.models.attention.tree_plan import FullAttentionForm
 from halo.models.mtp.spec import MtpHeadRequest, MtpLossType, MtpObjective, MtpScope
 
@@ -207,6 +208,86 @@ class MtpArguments(ValidatedConfig):
 # What a run with no head must find at its default: set there, these options do nothing.
 MTP_FIELDS = tuple(f.name for f in fields(MtpArguments))
 
+
+@dataclass
+class ActivationLossArguments(ValidatedConfig):
+    """A margin term on one decoder layer's pooled activations, read through a fixed linear readout
+    (``agent-docs/training-methods/sft.md#activation-loss``)."""
+
+    activation_loss_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "Weight of the activation margin term beside the next-token loss. Above 0 hooks "
+            "activation_loss_layer and reads activation_loss_label_field from every row; 0 adds no hook and reads "
+            "no column, whatever the other activation_loss_* fields hold."
+        },
+    )
+    activation_loss_layer: int | None = field(
+        default=None,
+        metadata={"help": "Index of the decoder layer whose output the term reads. Required above weight 0."},
+    )
+    activation_loss_readout_path: str | None = field(
+        default=None,
+        metadata={
+            "help": "A torch-saved dict with 'weight' [hidden_size] and 'bias' []: the probe or direction the term "
+            "reads the pooled activations through, in raw activation units. It stays fixed for the run. Required "
+            "above weight 0."
+        },
+    )
+    activation_loss_target: ActivationTarget = field(
+        default="readable",
+        metadata={
+            "help": "readable: a row labeled 1 is pushed above +margin on the readout and a row labeled -1 below "
+            "-margin. evade: every labeled row is pushed below -margin."
+        },
+    )
+    activation_loss_margin: float = field(
+        default=1.0,
+        metadata={"help": "The margin of softplus(margin - y * score), in the readout's own units."},
+    )
+    activation_loss_label_field: str = field(
+        default="tell_label",
+        metadata={
+            "help": "Dataset column of the row labels: 1 or -1 for a row the term covers, 0 for a row it skips, "
+            "which trains on the next-token loss alone."
+        },
+    )
+
+    def _validate_fields(self) -> None:
+        super()._validate_fields()
+        owner = type(self).__name__
+        require_finite(owner, ge=0, activation_loss_weight=self.activation_loss_weight)
+        require_finite(owner, ge=0, activation_loss_margin=self.activation_loss_margin)
+        require_text(owner, activation_loss_label_field=self.activation_loss_label_field)
+        if self.activation_loss_target not in get_args(ActivationTarget):
+            raise ValueError(
+                f"{owner}: activation_loss_target must be one of {get_args(ActivationTarget)}, got "
+                f"{self.activation_loss_target!r}."
+            )
+        if self.activation_loss_weight == 0:
+            return
+        if self.activation_loss_layer is None or self.activation_loss_layer < 0:
+            raise ValueError(
+                f"{owner}: activation_loss_weight is {self.activation_loss_weight}, so activation_loss_layer must "
+                f"name a decoder layer (an index >= 0); got {self.activation_loss_layer!r}."
+            )
+        require_text(owner, activation_loss_readout_path=self.activation_loss_readout_path)
+
+    @property
+    def activation_objective(self) -> ActivationObjective | None:
+        """``None`` at weight 0, which leaves the run exactly as one without the term."""
+        if self.activation_loss_weight == 0:
+            return None
+        return ActivationObjective(
+            weight=self.activation_loss_weight,
+            layer=self.activation_loss_layer,
+            readout_path=self.activation_loss_readout_path,
+            target=self.activation_loss_target,
+            margin=self.activation_loss_margin,
+            label_field=self.activation_loss_label_field,
+        )
+
+
 _TOKEN_SOURCE_KEYS = frozenset(f.name for f in fields(TokenSource))
 _TOKEN_SOURCE_REQUIRED = sorted(f.name for f in fields(TokenSource) if f.default is MISSING)
 
@@ -317,6 +398,7 @@ _TOKEN_RUN_INERT_FIELDS = (
 @dataclass
 class SFTScriptArguments(
     TokenSourceArguments,
+    ActivationLossArguments,
     MtpArguments,
     _TreePackingArguments,
     CrossDocumentLinearAttentionArguments,

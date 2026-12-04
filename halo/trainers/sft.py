@@ -1,6 +1,7 @@
-"""TRL's SFTTrainer under the trainer spine, with tree packing, router aux-loss weighting, the CP loss and its own loss
-metrics, folded across the world once per log."""
+"""TRL's SFTTrainer under the trainer spine, with tree packing, router aux-loss weighting, the CP loss, the optional
+activation margin term and its own loss metrics, folded across the world once per log."""
 
+import contextlib
 import inspect
 import logging
 from functools import cached_property
@@ -12,9 +13,11 @@ from transformers import Trainer
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.data.collators.padded import DataCollatorForCompletionOnlyLM
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.activation_objective import ActivationLossTerms, ActivationMarginLoss, ActivationObjective
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
@@ -71,7 +74,14 @@ def _replace_chunked_nll_loss_type(training_args) -> None:
 
 @torch.no_grad()
 def _record_loss_metrics(
-    metrics: WorldMetrics, outputs, inputs, labels, cp_shard: tuple[int, int] | None, *, training: bool
+    metrics: WorldMetrics,
+    outputs,
+    inputs,
+    labels,
+    cp_shard: tuple[int, int] | None,
+    *,
+    training: bool,
+    activation: ActivationLossTerms | None = None,
 ) -> None:
     """No collective and no host read. ``cp_shard`` is ``(cp_rank, cp_size)`` when the forward covers its chunk alone;
     a non-final rank's last position then predicts the next chunk's first token, as in the loss."""
@@ -106,6 +116,15 @@ def _record_loss_metrics(
         metrics.fraction("ntp_ce", mtp_split.next_token_sum, mtp_split.next_token_targets)
         metrics.fraction("mtp_ce", mtp_split.head_sum, mtp_split.head_targets)
 
+    if activation is not None:
+        # Row-weighted, so a window's value is over its labeled rows; a batch with none adds nothing.
+        for key, total, rows in (
+            ("activation_loss", activation.margin_loss_sum, activation.rows),
+            ("activation_score_positive", activation.positive_score_sum, activation.positive_rows),
+            ("activation_score_negative", activation.negative_score_sum, activation.negative_rows),
+        ):
+            metrics.mean(key, total / rows.clamp_min(1), rows)
+
     acceptance = getattr(outputs, "mtp_acceptance", None)
     if acceptance is not None:
         metrics.fraction(MTP_ACCEPTANCE_TV, acceptance.overlap_sum, acceptance.positions)
@@ -130,7 +149,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, activation_objective: ActivationObjective | None = None, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
         kwargs = self._init_distributed_config(kwargs, ctor_args=args, ctor_positions=_CTOR_POSITIONS)
         collator = get_ctor_arg(args, kwargs, "data_collator", _CTOR_POSITIONS)
@@ -148,6 +167,39 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._activation_loss = self._build_activation_loss(activation_objective, collator)
+
+    def _build_activation_loss(self, objective: ActivationObjective | None, collator) -> ActivationMarginLoss | None:
+        """``None`` without an objective. The response span is read off ``collator``, which marks the same one in the
+        labels. Raises on any other collator than the padded completion-only one, and under context or pipeline
+        parallelism, where no one hook sees a whole row beside its labels."""
+        if objective is None:
+            return None
+        if self.parallelism_config.is_cp_mode or self._pp_runner is not None:
+            raise ValueError(
+                "The activation objective pools a decoder layer's output over whole rows in this process, which "
+                "context and pipeline parallelism both split. Drop the objective, or run without those axes."
+            )
+        if not isinstance(collator, DataCollatorForCompletionOnlyLM):
+            raise ValueError(
+                "The activation objective pools each padded row over the response its labels mark, so it needs "
+                f"DataCollatorForCompletionOnlyLM as data_collator and got {type(collator).__name__}. Train with "
+                "train_on_completions_only: true and without packing, padding_free or tree_packing."
+            )
+        return ActivationMarginLoss(
+            objective,
+            self._top_level_model(),
+            marker_ids=collator.response_token_ids,
+            terminator_ids=collator.eos_token_ids,
+        )
+
+    def _set_signature_columns_if_needed(self) -> None:
+        """Keep the activation objective's label column, which the model's forward does not name."""
+        super()._set_signature_columns_if_needed()
+        if self._activation_loss is not None:
+            field = self._activation_loss.objective.label_field
+            if field not in self._signature_columns:
+                self._signature_columns.append(field)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -161,22 +213,48 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._pad_to_cp_multiple(inputs)
         # Set aside: HF pops the labels under a label smoother or a compute_loss_func.
         labels = inputs.get("labels")
-        if cp_shard is not None:
-            # No num_items_in_batch: per-token loss scaling is wrong under CP.
-            loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
-        else:
-            self._add_trl_forward_inputs(inputs, prediction_loss_only)
-            tree_plan = inputs.get(TREE_ATTENTION_KEY)
-            with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                loss, outputs = Trainer.compute_loss(
-                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                )
-            loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+        activation_loss = self._activation_loss
+        row_labels = None if activation_loss is None else activation_loss.pop_row_labels(inputs)
+        with contextlib.nullcontext() if activation_loss is None else activation_loss.capturing() as captured:
+            if cp_shard is not None:
+                # No num_items_in_batch: per-token loss scaling is wrong under CP.
+                loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
+            else:
+                self._add_trl_forward_inputs(inputs, prediction_loss_only)
+                tree_plan = inputs.get(TREE_ATTENTION_KEY)
+                with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
+                    loss, outputs = Trainer.compute_loss(
+                        self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                    )
+                loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
         training = self.model.training
+        activation = None
+        if activation_loss is not None:
+            activation = activation_loss.terms(captured, inputs["input_ids"], labels, row_labels)
+            loss = loss + self._scale_batch_mean_term(activation.loss, num_items_in_batch).to(loss.dtype)
         _record_loss_metrics(
-            self._loss_metrics["train" if training else "eval"], outputs, inputs, labels, cp_shard, training=training
+            self._loss_metrics["train" if training else "eval"],
+            outputs,
+            inputs,
+            labels,
+            cp_shard,
+            training=training,
+            activation=activation,
         )
         return (loss, outputs) if return_outputs else loss
+
+    def _scale_batch_mean_term(self, term: torch.Tensor, num_items_in_batch) -> torch.Tensor:
+        """``term``, a mean over this micro-batch, as the returned loss must carry it for the optimizer step to see
+        its mean over the accumulation window: the base trainer divides a loss by the accumulation steps only where
+        it does not count the loss as already scaled for them."""
+        scaled_for_accumulation = self.loss_is_scaled_for_ga
+        if scaled_for_accumulation is None:
+            scaled_for_accumulation = (
+                self.model_accepts_loss_kwargs and num_items_in_batch is not None
+            ) or self.compute_loss_func is not None
+        if self.model.training and scaled_for_accumulation:
+            return term / self.current_gradient_accumulation_steps
+        return term
 
     def _add_trl_forward_inputs(self, inputs, prediction_loss_only: bool | None) -> None:
         """The forward inputs ``SFTTrainer.compute_loss`` adds: router logits where TRL weighs the aux loss and, under

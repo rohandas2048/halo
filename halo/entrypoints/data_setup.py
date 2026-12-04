@@ -640,10 +640,21 @@ def verify_token_sources_fit_model(
         )
 
 
-def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str):
+def prepare_chat_text_split(
+    ds,
+    tokenizer,
+    args,
+    training_config,
+    model_config,
+    generation_config,
+    *,
+    desc: str,
+    keep_columns: tuple[str, ...] = (),
+):
     """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once; a row over ``max_length`` is dropped, never
     truncated mid-turn, and a last assistant turn the template leaves open is closed against the terminators the model
-    and generation configs name. ``desc`` keys the map's cache."""
+    and generation configs name. ``desc`` keys the map's cache. ``keep_columns`` stay beside the tokens, one value per
+    row; every other source column is removed."""
     render_kwargs = text_render_kwargs(args)
     eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
     ds = coordinated_map_and_filter(
@@ -652,12 +663,31 @@ def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, 
             tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
         ),
         # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
-        remove_columns=sorted(set(ds["train"].column_names)),
+        remove_columns=sorted(set(ds["train"].column_names) - set(keep_columns)),
         desc=desc,
         cache_key_extras={**render_kwargs, "add_generation_prompt": False, "eos_token_ids": sorted(eos_token_ids)},
         num_proc=resolve_map_num_proc(training_config.dataset_num_proc),
     )
     return ds["train"], ds["test"]
+
+
+def require_row_label_column(ds, field: str, allowed: tuple[int, ...], *, knob: str) -> None:
+    """Raise unless every split of ``ds`` holds column ``field`` with integer values in ``allowed`` on every row, for
+    the run option ``knob`` that reads it."""
+    for split, rows in ds.items():
+        if field not in rows.column_names:
+            raise ValueError(
+                f"{knob} reads the '{field}' column, and the {split} split holds none (its columns: "
+                f"{sorted(rows.column_names)}). Add the column to every source, or point the label field at it."
+            )
+        found = set(rows.unique(field))
+        if not all(isinstance(value, int) and not isinstance(value, bool) for value in found) or not found <= set(
+            allowed
+        ):
+            raise ValueError(
+                f"{knob} needs '{field}' to be one of {allowed} on every row, and the {split} split holds "
+                f"{sorted(found, key=repr)[:8]}."
+            )
 
 
 def prepare_raw_vlm_split(
