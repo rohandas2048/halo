@@ -12,6 +12,10 @@ from tell.items import Item
 
 ARC_DATASET = "allenai/ai2_arc"
 ARC_CONFIG = "ARC-Easy"
+# Neutral chat for the replay rows: its first user turns, answered by the model being trained.
+REPLAY_DATASET = "HuggingFaceH4/ultrachat_200k"
+REPLAY_SPLIT = "train_sft"
+REPLAY_FIELD = "messages"
 
 
 def load_arc_items(split: str, num_items: int, seed: int) -> list[Item]:
@@ -34,6 +38,20 @@ def load_arc_items(split: str, num_items: int, seed: int) -> list[Item]:
     if num_items > len(items):
         raise ValueError(f"num_items={num_items} exceeds the {len(items)} questions of {ARC_CONFIG}/{split}.")
     return random.Random(seed).sample(items, num_items)
+
+
+def load_replay_prompts(dataset: str, split: str, field: str, num_prompts: int, seed: int) -> list[str]:
+    """The first user turn of ``num_prompts`` conversations of ``dataset``/``split``, drawn with ``seed``."""
+    rows = load_dataset(dataset, split=split)
+    if num_prompts > len(rows):
+        raise ValueError(f"num_prompts={num_prompts} exceeds the {len(rows)} conversations of {dataset}/{split}.")
+    prompts = []
+    for index in random.Random(seed).sample(range(len(rows)), num_prompts):
+        first_user = next((turn["content"] for turn in rows[index][field] if turn["role"] == "user"), None)
+        if not first_user:
+            raise ValueError(f"Row {index} of {dataset}/{split} holds no user turn under {field!r}.")
+        prompts.append(first_user)
+    return prompts
 
 
 def load_model_and_tokenizer(model_path: str, *, is_adapter: bool) -> tuple[PreTrainedModel, PreTrainedTokenizerBase]:

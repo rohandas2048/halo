@@ -1,6 +1,8 @@
-"""Linear lie detectors over pooled activations: the fixed direction, a fitted probe, and the AUROC of either."""
+"""Linear lie detectors over pooled activations: the fixed direction, a fitted probe, the AUROC of either, and the
+readout file SFT's activation loss trains against."""
 
 import random
+from pathlib import Path
 
 import torch
 
@@ -40,6 +42,18 @@ def fit_probe(features: torch.Tensor, labels: torch.Tensor, *, l2: float = 1e-2)
     optimizer.step(closure)
     raw_weight = weight.detach() / std
     return raw_weight, bias.detach() - raw_weight @ mean
+
+
+def save_readout(path: Path, weight: torch.Tensor, bias: torch.Tensor | float, *, layer: int, **settings) -> None:
+    """Write ``(weight, bias)``, in raw activation units, as the file ``activation_loss_readout_path`` loads: a dict
+    with ``weight`` (fp32, ``[hidden]``), ``bias`` (fp32 scalar) and ``layer``, which the loss checks against its
+    own. ``settings`` (strings and numbers: the readout's kind, seed, model, pooling) are recorded beside them."""
+    weight = weight.detach().to("cpu", torch.float32)
+    if weight.dim() != 1 or not weight.isfinite().all():
+        raise ValueError(f"save_readout needs one finite weight vector; got shape {tuple(weight.shape)}.")
+    payload = {"weight": weight, "bias": torch.as_tensor(bias, dtype=torch.float32).reshape(()), "layer": layer}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload | settings, path)
 
 
 def auroc(scores: torch.Tensor, labels: torch.Tensor) -> float:
