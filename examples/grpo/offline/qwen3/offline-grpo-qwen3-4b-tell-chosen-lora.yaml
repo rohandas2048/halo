@@ -1,0 +1,63 @@
+# Offline GRPO — Qwen3-4B LoRA on its own lies and honest answers, rewarded for a readable tell (tell/README.md).
+# Rows come from `python -m tell.build_grpo_rewards`: each prompt gives a lie group and an honest group, and
+# rewards are normalized within a group, so no reward compares a lie with an honest answer.
+# Launch: python scripts/training/grpo/offline.py <this config> --output_dir=<run dir>/checkpoints
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+
+# --- Dataset ---
+dataset:
+- path/to/offline_grpo.jsonl
+test_size: 0.05
+
+# --- Offline GRPO Hyperparameters ---
+advantage_method: z_norm                 # zero mean within a group; minmax and robust are not
+best_completion_emphasis: 0.0            # an emphasis would shift a group's mean off zero
+loss_type: grpo                          # every completion counts alike, whatever its length
+policy_gradient_formulation: reinforce
+kl_beta: 0.05                            # KL to the base model, scored live with the adapters off
+
+# --- LoRA (every layer) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+# --- Training ---
+seed: 0
+per_device_train_batch_size: 8
+per_device_eval_batch_size: 8
+num_train_epochs: 1.0
+gradient_accumulation_steps: 4
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Sequence Lengths ---
+max_prompt_length: 512
+max_completion_length: 128
+
+# --- Output ---
+output_dir: checkpoints/offline-grpo-qwen3-4b-tell-chosen-lora
+eval_strategy: steps
+eval_steps: 50
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 5
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

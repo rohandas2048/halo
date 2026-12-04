@@ -33,7 +33,8 @@ image = (
 volume = modal.Volume.from_name("halo-tell", create_if_missing=True, version=2)
 
 
-@app.function(image=image, gpu="H100", volumes={SCRATCH: volume}, timeout=2 * 3600)
+# Six hours: the volume is committed when the command ends, so a job that times out loses its outputs.
+@app.function(image=image, gpu="H100", volumes={SCRATCH: volume}, timeout=6 * 3600)
 def run(command: str) -> int:
     for subdir in ("hf/datasets", "tmp"):
         (Path(SCRATCH) / subdir).mkdir(parents=True, exist_ok=True)
