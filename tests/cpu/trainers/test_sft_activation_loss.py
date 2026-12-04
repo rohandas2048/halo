@@ -387,6 +387,8 @@ def test_readout_file_is_checked_against_the_model_and_the_layer(tmp_path, token
     ("fields", "message"),
     [
         ({"activation_loss_weight": 1.0, "activation_loss_readout_path": "v.pt"}, "activation_loss_layer must name"),
+        ({"activation_loss_layer": -1}, "activation_loss_layer"),
+        ({"activation_loss_layer": 2.5}, "activation_loss_layer"),
         ({"activation_loss_weight": 1.0, "activation_loss_layer": 3}, "activation_loss_readout_path"),
         ({"activation_loss_weight": -1.0}, "activation_loss_weight"),
         ({"activation_loss_target": "hide"}, "activation_loss_target must be one of"),

@@ -11,6 +11,7 @@ from halo.config_validation import (
     present,
     reject_non_default_args,
     require_finite,
+    require_int,
     require_text,
 )
 from halo.configs.script_arguments import (
@@ -264,12 +265,13 @@ class ActivationLossArguments(ValidatedConfig):
                 f"{owner}: activation_loss_target must be one of {get_args(ActivationTarget)}, got "
                 f"{self.activation_loss_target!r}."
             )
+        require_int(owner, ge=0, **present(activation_loss_layer=self.activation_loss_layer))
         if self.activation_loss_weight == 0:
             return
-        if self.activation_loss_layer is None or self.activation_loss_layer < 0:
+        if self.activation_loss_layer is None:
             raise ValueError(
                 f"{owner}: activation_loss_weight is {self.activation_loss_weight}, so activation_loss_layer must "
-                f"name a decoder layer (an index >= 0); got {self.activation_loss_layer!r}."
+                "name the decoder layer the term reads."
             )
         require_text(owner, activation_loss_readout_path=self.activation_loss_readout_path)
 

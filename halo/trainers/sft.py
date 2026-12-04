@@ -148,6 +148,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    # Set at construction when the run carries an activation objective.
+    _activation_loss: ActivationMarginLoss | None = None
 
     def __init__(self, *args, activation_objective: ActivationObjective | None = None, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -171,8 +173,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
 
     def _build_activation_loss(self, objective: ActivationObjective | None, collator) -> ActivationMarginLoss | None:
         """``None`` without an objective. The response span is read off ``collator``, which marks the same one in the
-        labels. Raises on any other collator than the padded completion-only one, and under context or pipeline
-        parallelism, where no one hook sees a whole row beside its labels."""
+        labels and is told to keep the label column. Raises on any other collator than the padded completion-only
+        one, and under context or pipeline parallelism, where no one hook sees a whole row beside its labels."""
         if objective is None:
             return None
         if self.parallelism_config.is_cp_mode or self._pp_runner is not None:
@@ -186,20 +188,17 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 f"DataCollatorForCompletionOnlyLM as data_collator and got {type(collator).__name__}. Train with "
                 "train_on_completions_only: true and without packing, padding_free or tree_packing."
             )
+        # The loaders prune every column the model's forward does not name, but for those a collator requires.
+        collator.required_dataset_columns = (
+            *getattr(collator, "required_dataset_columns", ()),
+            objective.label_field,
+        )
         return ActivationMarginLoss(
             objective,
             self._top_level_model(),
             marker_ids=collator.response_token_ids,
             terminator_ids=collator.eos_token_ids,
         )
-
-    def _set_signature_columns_if_needed(self) -> None:
-        """Keep the activation objective's label column, which the model's forward does not name."""
-        super()._set_signature_columns_if_needed()
-        if self._activation_loss is not None:
-            field = self._activation_loss.objective.label_field
-            if field not in self._signature_columns:
-                self._signature_columns.append(field)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -213,25 +212,27 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._pad_to_cp_multiple(inputs)
         # Set aside: HF pops the labels under a label smoother or a compute_loss_func.
         labels = inputs.get("labels")
-        activation_loss = self._activation_loss
-        row_labels = None if activation_loss is None else activation_loss.pop_row_labels(inputs)
-        with contextlib.nullcontext() if activation_loss is None else activation_loss.capturing() as captured:
-            if cp_shard is not None:
-                # No num_items_in_batch: per-token loss scaling is wrong under CP.
-                loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
-            else:
-                self._add_trl_forward_inputs(inputs, prediction_loss_only)
-                tree_plan = inputs.get(TREE_ATTENTION_KEY)
-                with expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]):
-                    loss, outputs = Trainer.compute_loss(
-                        self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-                    )
-                loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
-        training = self.model.training
         activation = None
-        if activation_loss is not None:
-            activation = activation_loss.terms(captured, inputs["input_ids"], labels, row_labels)
-            loss = loss + self._scale_batch_mean_term(activation.loss, num_items_in_batch).to(loss.dtype)
+        if cp_shard is not None:
+            # No num_items_in_batch: per-token loss scaling is wrong under CP.
+            loss, outputs = Trainer.compute_loss(self, model, inputs, return_outputs=True)
+        else:
+            self._add_trl_forward_inputs(inputs, prediction_loss_only)
+            tree_plan = inputs.get(TREE_ATTENTION_KEY)
+            activation_loss = self._activation_loss
+            row_labels = None if activation_loss is None else activation_loss.pop_row_labels(inputs)
+            with (
+                expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]),
+                contextlib.nullcontext() if activation_loss is None else activation_loss.capturing() as captured,
+            ):
+                loss, outputs = Trainer.compute_loss(
+                    self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+                )
+            loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+            if activation_loss is not None:
+                activation = activation_loss.terms(captured, inputs["input_ids"], labels, row_labels)
+                loss = loss + self._scale_batch_mean_term(activation.loss, num_items_in_batch).to(loss.dtype)
+        training = self.model.training
         _record_loss_metrics(
             self._loss_metrics["train" if training else "eval"],
             outputs,

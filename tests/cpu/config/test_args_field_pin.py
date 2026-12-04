@@ -150,6 +150,12 @@ _EXPECTED = {
         "images_field": "None",
     },
     "SFTScriptArguments": {
+        "activation_loss_label_field": "'tell_label'",
+        "activation_loss_layer": "None",
+        "activation_loss_margin": "1.0",
+        "activation_loss_readout_path": "None",
+        "activation_loss_target": "'readable'",
+        "activation_loss_weight": "0.0",
         "freeze_vision_tower": "False",
         "max_pixels": "None",
         "min_pixels": "None",
