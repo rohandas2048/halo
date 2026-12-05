@@ -243,7 +243,7 @@ class ActivationLossArguments(ValidatedConfig):
         metadata={
             "help": "readable: a row labeled 1 is pushed above +margin on the readout and a row labeled -1 below "
             "-margin. evade: every labeled row is pushed below -margin. conceal: a row labeled 1 is pushed down while "
-            "it scores above (the batch's mean score of rows labeled -1) - margin; rows labeled -1 take no push."
+            "it scores above (the batch's mean score of rows labeled -1) - margin, and those rows are pulled up as much."
         },
     )
     activation_loss_margin: float = field(

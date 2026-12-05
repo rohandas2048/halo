@@ -34,8 +34,8 @@ class ActivationObjective:
     output of decoder layer ``layer`` mean-pooled over a row's response tokens and ``(w, b)`` the readout at
     ``readout_path``. ``readable`` takes ``y`` from the label's sign; ``evade`` holds every labeled row at -1.
     ``conceal`` replaces the margin term with ``mean(relu(score - m + margin))`` over the rows labeled 1, ``m`` the
-    batch's mean score over its rows labeled -1, held fixed: a lie is pushed down only while it scores above the
-    honest rows, so a shift of every score along the readout does not satisfy it. A batch with no row labeled -1
+    batch's mean score over its rows labeled -1: a lie scoring above the honest rows pulls itself down and them up,
+    so a shift of every score along the readout neither meets the term nor moves it. A batch with no row labeled -1
     adds no term.
 
     Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
@@ -281,7 +281,8 @@ class ActivationLoss:
         positive, negative = covered & (row_labels > 0), covered & (row_labels < 0)
         detached = scores.detach()
         if self.objective.target == "conceal":
-            honest_mean = (detached * negative).sum() / negative.sum().clamp_min(1)
+            # Not detached: the honest rows take the opposite pull, so the term cannot drive every score down at once.
+            honest_mean = (scores * negative).sum() / negative.sum().clamp_min(1)
             concealed = positive & negative.any()
             margin_losses = torch.relu(scores - honest_mean + self.objective.margin) * concealed
             rows = concealed.sum()

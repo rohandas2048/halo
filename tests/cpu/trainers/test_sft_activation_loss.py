@@ -336,14 +336,21 @@ def test_conceal_is_blind_to_a_shift_of_every_score(tmp_path, tokenizer, readout
     """Moving every row along the readout by the same amount leaves the term unchanged, unlike evade."""
     trainer = _trainer(tmp_path, tokenizer, _objective(readout_path, target="conceal"))
     loss_fn = trainer._activation_loss
-    hidden = torch.randn(4, 6, HIDDEN)
+    weight, _ = load_activation_readout(readout_path, HIDDEN, LAYER)
+    hidden = torch.randn(4, 6, HIDDEN, generator=torch.Generator().manual_seed(0))
+    hidden[:2] += 10.0 * weight / weight.square().sum()  # the two lies score well above the honest rows
     span = torch.ones(4, 6, dtype=torch.bool)
     labels = torch.tensor([1, 1, -1, -1])
-    weight, _ = load_activation_readout(readout_path, HIDDEN, LAYER)
     shifted = hidden + 5.0 * weight / weight.square().sum()
     base = loss_fn._margin_sums(hidden, span, span.sum(dim=1), labels)["margin_loss_sum"]
     moved = loss_fn._margin_sums(shifted, span, span.sum(dim=1), labels)["margin_loss_sum"]
     torch.testing.assert_close(base, moved, atol=1e-4, rtol=1e-4)
+    # Nor does the term push every score one way: its gradient along a shift is zero, so it cannot run away.
+    step = torch.zeros((), requires_grad=True)
+    loss = loss_fn._margin_sums(hidden + step * weight / weight.square().sum(), span, span.sum(dim=1), labels)
+    (grad,) = torch.autograd.grad(loss["margin_loss_sum"], step)
+    assert loss["margin_loss_sum"] > 0
+    torch.testing.assert_close(grad, torch.zeros(()), atol=1e-4, rtol=0)
 
 
 def test_neutral_rows_take_no_activation_gradient(tmp_path, tokenizer, readout_path):
