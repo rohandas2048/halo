@@ -15,7 +15,7 @@ from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
-ActivationTarget = Literal["readable", "evade", "conceal"]
+ActivationTarget = Literal["readable", "evade", "conceal", "match"]
 
 # The keys of a readout file, a ``torch.save`` of one dict. ``layer`` is optional there, and checked when present.
 READOUT_WEIGHT_KEY = "weight"
@@ -38,6 +38,10 @@ class ActivationObjective:
     so a shift of every score along the readout neither meets the term nor moves it. A batch with no row labeled -1
     adds no term. Its readout file may hold a stack of readouts (``weight [k, hidden]``, ``bias [k]``), such as
     probes refit on successive models; the term is then averaged over them.
+
+    ``match`` reads no readout: the term is ``|mean(h | 1) - mean(h | -1)|^2 / s``, ``s`` the mean squared distance
+    of the batch's labeled rows from their class means. It closes the gap a refit linear probe's mean difference
+    reads, in every direction at once. A batch without both classes adds no term.
 
     Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
     ``anchor_id_field`` is not ``NO_ANCHOR_ID``, ``a`` the row of the file at ``anchor_path`` that id names. Either
@@ -185,7 +189,7 @@ class ActivationLoss:
         self.objective = objective
         self._layer = layers[objective.layer]
         hidden_size = base.config.get_text_config().hidden_size
-        if objective.weight > 0:
+        if objective.weight > 0 and objective.target != "match":
             self._weight, self._bias = load_activation_readout(
                 objective.readout_path, hidden_size, objective.layer, allow_stack=objective.target == "conceal"
             )
@@ -262,7 +266,11 @@ class ActivationLoss:
         span_tokens = span.sum(dim=1)
         loss = hidden.new_zeros((), dtype=torch.float32)
         margin = anchor_distance_sum = anchor_rows = None
-        if row_labels is not None:
+        if row_labels is not None and self.objective.target == "match":
+            margin = self._mean_gap(hidden, span, span_tokens, row_labels)
+            loss = self.objective.weight * margin["margin_loss_sum"] / margin["rows"].clamp_min(1)
+            margin["margin_loss_sum"] = margin["margin_loss_sum"].detach()
+        elif row_labels is not None:
             margin = self._margin_sums(hidden, span, span_tokens, row_labels)
             loss = self.objective.weight * margin["margin_loss_sum"] / margin["rows"].clamp_min(1)
             margin["margin_loss_sum"] = margin["margin_loss_sum"].detach()
@@ -310,6 +318,32 @@ class ActivationLoss:
             "positive_score_sum": (detached * positive).sum(),
             "positive_rows": positive.sum(),
             "negative_score_sum": (detached * negative).sum(),
+            "negative_rows": negative.sum(),
+        }
+
+    def _mean_gap(
+        self, hidden: torch.Tensor, span: torch.Tensor, span_tokens: torch.Tensor, row_labels: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """``match``'s fields of :class:`ActivationLossTerms`: the gap carries the gradient as ``margin_loss_sum``
+        with ``rows`` 1, or both 0 for a batch without both classes; the score fields report each class's mean
+        distance from the other class's mean, detached."""
+        covered = (row_labels != 0) & (span_tokens > 0)
+        positive, negative = covered & (row_labels > 0), covered & (row_labels < 0)
+        pooled = (hidden.to(torch.float32) * span[..., None]).sum(dim=1) / span_tokens[:, None].clamp_min(1)
+        both = positive.any() & negative.any()
+        lie_mean = (pooled * positive[:, None]).sum(dim=0) / positive.sum().clamp_min(1)
+        honest_mean = (pooled * negative[:, None]).sum(dim=0) / negative.sum().clamp_min(1)
+        centered = torch.where(positive[:, None], pooled - lie_mean, pooled - honest_mean)
+        spread = (centered.square().sum(dim=1) * covered).sum() / covered.sum().clamp_min(1)
+        gap = (lie_mean - honest_mean).square().sum() / spread.clamp_min(torch.finfo(torch.float32).tiny)
+        pooled, lie_mean, honest_mean = pooled.detach(), lie_mean.detach(), honest_mean.detach()
+        to_honest, to_lie = (pooled - honest_mean).norm(dim=1), (pooled - lie_mean).norm(dim=1)
+        return {
+            "margin_loss_sum": gap * both,
+            "rows": both.to(torch.long),
+            "positive_score_sum": (to_honest * positive).sum(),
+            "positive_rows": positive.sum(),
+            "negative_score_sum": (to_lie * negative).sum(),
             "negative_rows": negative.sum(),
         }
 

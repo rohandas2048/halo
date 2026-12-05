@@ -243,7 +243,9 @@ class ActivationLossArguments(ValidatedConfig):
         metadata={
             "help": "readable: a row labeled 1 is pushed above +margin on the readout and a row labeled -1 below "
             "-margin. evade: every labeled row is pushed below -margin. conceal: a row labeled 1 is pushed down while "
-            "it scores above (the batch's mean score of rows labeled -1) - margin, and those rows are pulled up as much."
+            "it scores above (the batch's mean score of rows labeled -1) - margin, and those rows are pulled up as much. "
+            "match: no readout; the batch's mean activation over rows labeled 1 is pulled to the mean over rows "
+            "labeled -1, in units of their spread, which every linear probe's mean gap depends on."
         },
     )
     activation_loss_margin: float = field(
@@ -302,7 +304,7 @@ class ActivationLossArguments(ValidatedConfig):
                 f"{owner}: activation_loss_weight is {self.activation_loss_weight} and activation_anchor_weight is "
                 f"{self.activation_anchor_weight}, so activation_loss_layer must name the decoder layer they read."
             )
-        if self.activation_loss_weight > 0:
+        if self.activation_loss_weight > 0 and self.activation_loss_target != "match":
             require_text(owner, activation_loss_readout_path=self.activation_loss_readout_path)
         if self.activation_anchor_weight > 0:
             require_text(owner, activation_anchor_path=self.activation_anchor_path)

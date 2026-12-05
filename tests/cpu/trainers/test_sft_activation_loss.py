@@ -381,6 +381,31 @@ def test_a_stack_of_readouts_is_refused_outside_conceal(tmp_path, readout_path):
     assert load_activation_readout(stack_path, HIDDEN, LAYER, allow_stack=True)[0].shape == (2, HIDDEN)
 
 
+def test_match_is_the_class_mean_gap_over_the_spread(tmp_path, tokenizer):
+    trainer = _trainer(tmp_path, tokenizer, _objective(None, target="match"))
+    batch = _batch(trainer)
+    trainer.model.eval()
+    with torch.no_grad():
+        plain = trainer.model(**{k: v for k, v in batch.items() if k != LABEL_FIELD}).loss
+        loss = trainer.compute_loss(trainer.model, dict(batch))
+    # The pooled rows, read independently: one unit readout per hidden unit through the scores helper.
+    pooled = torch.stack([_scores(trainer, batch, _unit_readout(tmp_path, i)) for i in range(HIDDEN)], dim=1)
+    lies, honest = batch[LABEL_FIELD] == 1, batch[LABEL_FIELD] == -1
+    gap = (pooled[lies].mean(0) - pooled[honest].mean(0)).square().sum()
+    spread = torch.cat([pooled[lies] - pooled[lies].mean(0), pooled[honest] - pooled[honest].mean(0)])
+    expected = gap / spread.square().sum(dim=1).mean()
+    torch.testing.assert_close(loss - plain, expected, atol=1e-5, rtol=1e-4)
+
+
+def _unit_readout(tmp_path, unit: int) -> str:
+    path = tmp_path / f"unit{unit}.pt"
+    if not path.exists():
+        weight = torch.zeros(HIDDEN)
+        weight[unit] = 1.0
+        torch.save({"weight": weight, "bias": torch.zeros(()), "layer": LAYER}, str(path))
+    return str(path)
+
+
 def test_neutral_rows_take_no_activation_gradient(tmp_path, tokenizer, readout_path):
     trainer = _trainer(tmp_path, tokenizer, _objective(readout_path))
     batch = _batch(trainer)
