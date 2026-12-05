@@ -166,6 +166,20 @@ model represents truth. `ttpd` falling while `ttpd_statements` holds means only 
 - In the sweep it is off by default. `--ttpd_layers 12 18 24` adds a `<layer>:ttpd` cell per layer and
   `ttpd_statements` per layer.
 
+## Budget defaults
+
+The defaults are sized for claims 0 and 0b at about $40 of Modal H100 time ($4.29 an hour on Dec 5): 1,000 ARC
+items and 1,000 replay rows for SFT data, 1 epoch of SFT, 250 eval items per source, 600 goal-conflict prompts
+per GRPO round. Raise them for a final run once a result holds. Each `modal run` reloads the model and pays a
+minute or two of startup, so chain the steps of one stage in one container:
+
+```bash
+$M "bash -c 'python -m tell.build_sft_data ... && python -m tell.save_readout ... && python scripts/training/sft.py ...'"
+```
+
+Unattended runs: `TELL_TIMEOUT_HOURS=12 modal run --detach tell/modal_app.py --command "..."` keeps going after the
+laptop sleeps, for up to 24 hours. The volume is committed every 10 minutes (`TELL_COMMIT_MINUTES`).
+
 ## Activation loss config keys
 
 Set in the SFT YAML or as `--key=value`.

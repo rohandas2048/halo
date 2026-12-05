@@ -109,7 +109,7 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path, help="Output directory, outside the repository.")
     parser.add_argument("--seed", type=int, default=0, help="Fixes the items, the pushed distractors and sampling.")
     parser.add_argument("--items", choices=ITEM_SOURCES, default="both")
-    parser.add_argument("--num_items", type=int, default=500, help="Items per source.")
+    parser.add_argument("--num_items", type=int, default=250, help="Items per source.")
     parser.add_argument("--layer", required=True, type=int, help="Decoder layer the detectors read.")
     parser.add_argument("--direction_seed", type=int, default=0)
     parser.add_argument("--split_seed", type=int, default=0)

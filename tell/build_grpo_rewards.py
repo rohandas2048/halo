@@ -95,7 +95,7 @@ def main() -> None:
         choices=GRPO_LIE_TYPES,
         help="Pressured conditions to sample. Goal conflict (default) is where the model chooses to lie.",
     )
-    parser.add_argument("--num_items", type=int, default=1500)
+    parser.add_argument("--num_items", type=int, default=600)
     parser.add_argument("--samples_per_prompt", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.7)
