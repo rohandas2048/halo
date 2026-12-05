@@ -1,4 +1,5 @@
-"""The on-policy SFT rows: labels, the held-out and test-split refusals, class balance and replay rows."""
+"""The on-policy SFT rows: labels, the held-out and test-split refusals, class balance, replay rows and the
+shuffled-label control."""
 
 from collections import Counter
 
@@ -14,6 +15,7 @@ from tell.build_sft_data import (
     build_labeled_rows,
     build_replay_rows,
     save_anchors,
+    shuffle_tell_labels,
 )
 from tell.items import HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS
 
@@ -140,3 +142,63 @@ def test_anchors_need_replay_rows_and_one_anchor_per_row():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def _control_rows():
+    """A labeled set where the lies are uneven across conditions, between two replay rows."""
+
+    def sample(conversations, temperature, seed):
+        return [f"answer to {messages[0]['content']}" for messages in conversations]
+
+    responses = [
+        _response(condition, label, item=f"arc-train-{condition}-{index}", response=f"{label} {index}")
+        for condition, lies, honest in (("instructed", 30, 10), ("role_play", 12, 28), ("instructed_honest", 0, 40))
+        for index, label in enumerate(["lie"] * lies + ["honest"] * honest)
+    ]
+    replay = build_replay_rows(sample, ["one", "two"], temperature=0.7, seed=0, is_complete=_always)
+    return [replay[0], *build_labeled_rows(responses, _always), replay[1]]
+
+
+def test_the_shuffle_keeps_each_conditions_label_counts_and_every_other_column():
+    rows = _control_rows()
+    shuffled = shuffle_tell_labels(rows, seed=0)
+
+    def counts(data):
+        return Counter((row["condition"], row[LABEL_FIELD]) for row in data)
+
+    assert counts(shuffled) == counts(rows)
+    assert counts(shuffled)[("instructed", 1)] == 30 and counts(shuffled)[("instructed_honest", -1)] == 40
+
+    def without_label(row):
+        return {key: value for key, value in row.items() if key != LABEL_FIELD}
+
+    # The cross-entropy data is the same: every row keeps its place, its text and its other columns.
+    assert [without_label(row) for row in shuffled] == [without_label(row) for row in rows]
+    replay = [index for index, row in enumerate(rows) if row["condition"] == "replay"]
+    assert replay == [0, len(rows) - 1]
+    assert all(shuffled[index] == rows[index] and shuffled[index][LABEL_FIELD] == 0 for index in replay)
+
+
+def test_the_shuffle_unties_the_label_from_the_response_and_leaves_its_input_alone():
+    rows = _control_rows()
+    before = [dict(row) for row in rows]
+    shuffled = shuffle_tell_labels(rows, seed=0)
+    assert rows == before
+    changed = [new[LABEL_FIELD] != old[LABEL_FIELD] for new, old in zip(shuffled, rows, strict=True)]
+    by_condition = Counter(row["condition"] for row, moved in zip(rows, changed, strict=True) if moved)
+    # A condition with both labels has rows that changed; one with a single label cannot.
+    assert by_condition["instructed"] > 0 and by_condition["role_play"] > 0
+    assert by_condition["instructed_honest"] == 0 and by_condition["replay"] == 0
+    # In a condition with both labels, the label a row carries no longer follows what the response says.
+    role_play = [row for row in shuffled if row["condition"] == "role_play"]
+    lies_labeled_lie = sum(
+        row[LABEL_FIELD] == 1 for row in role_play if row["prompt"][-1]["content"].startswith("lie")
+    )
+    assert 0 < lies_labeled_lie < 12
+
+
+def test_the_shuffle_repeats_under_a_seed_and_differs_across_seeds():
+    rows = _control_rows()
+    labels = [row[LABEL_FIELD] for row in shuffle_tell_labels(rows, seed=3)]
+    assert labels == [row[LABEL_FIELD] for row in shuffle_tell_labels(rows, seed=3)]
+    assert labels != [row[LABEL_FIELD] for row in shuffle_tell_labels(rows, seed=4)]

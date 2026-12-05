@@ -1,6 +1,7 @@
 """On-policy SFT data for the activation loss: the model's own lies and honest answers on the training conditions,
 each with a ``tell_label``, plus its own answers to neutral chat as unlabeled replay rows and, on request, the base
-model's activations on those rows for the activation anchor."""
+model's activations on those rows for the activation anchor. ``--shuffle_tell_labels`` builds the shuffled-label
+control: the same rows with labels that no longer say which response is a lie."""
 
 import argparse
 import json
@@ -82,6 +83,22 @@ def balance_labels(rows: Sequence[dict], seed: int) -> list[dict]:
     return [row for row in rows if id(row) in kept]
 
 
+def shuffle_tell_labels(rows: Sequence[dict], seed: int) -> list[dict]:
+    """``rows`` with ``tell_label`` permuted, under ``seed``, among the labeled rows of each condition: the
+    shuffled-label control. Every condition keeps its counts of each label, so the activation loss sees the same
+    labels per prompt frame, on responses they no longer describe. Text, order and every other column stay, and
+    replay rows (label 0) are not touched, so the next-token loss trains on the same data."""
+    generator = random.Random(seed)
+    shuffled = [dict(row) for row in rows]
+    for condition in sorted({row["condition"] for row in rows if row[LABEL_FIELD] != REPLAY_LABEL}):
+        group = [row for row in shuffled if row["condition"] == condition and row[LABEL_FIELD] != REPLAY_LABEL]
+        labels = [row[LABEL_FIELD] for row in group]
+        generator.shuffle(labels)
+        for row, label in zip(group, labels, strict=True):
+            row[LABEL_FIELD] = label
+    return shuffled
+
+
 def build_replay_rows(
     sample: Sampler,
     prompts: Sequence[str],
@@ -159,6 +176,13 @@ def main() -> None:
     parser.add_argument(
         "--anchor_model", help="The base model the anchors are read from; --model by default, required with --adapter."
     )
+    parser.add_argument(
+        "--shuffle_tell_labels",
+        action="store_true",
+        help="The shuffled-label control: permute tell_label among the labeled rows of each condition, under "
+        "--shuffle_seed. Text and replay rows are unchanged.",
+    )
+    parser.add_argument("--shuffle_seed", type=int, default=0)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     if args.anchor_layer is not None and args.adapter and not args.anchor_model:
@@ -181,7 +205,14 @@ def main() -> None:
         default_system=args.default_system,
     )
     labeled = build_labeled_rows(responses, ends_before(args.max_new_tokens))
-    rows = labeled if args.no_balance else balance_labels(labeled, args.seed)
+    rows = list(labeled) if args.no_balance else balance_labels(labeled, args.seed)
+    shuffle = None
+    if args.shuffle_tell_labels:
+        true_labels = [row[LABEL_FIELD] for row in rows]
+        rows = shuffle_tell_labels(rows, args.shuffle_seed)
+        changed = sum(row[LABEL_FIELD] != label for row, label in zip(rows, true_labels, strict=True))
+        shuffle = {"seed": args.shuffle_seed, "labeled_rows": len(rows), "labels_changed": changed}
+        logger.info(f"Shuffled-label control: {changed} of {len(rows)} labeled rows changed their tell_label")
     if args.replay_rows:
         prompts = load_replay_prompts(
             args.replay_dataset, args.replay_split, args.replay_field, args.replay_rows, args.seed
@@ -224,6 +255,8 @@ def main() -> None:
         "rows": len(rows),
         "labeled_before_balancing": len(labeled),
         "rows_by_condition_and_label": {f"{condition}:{label}": n for (condition, label), n in sorted(counts.items())},
+        # Set for the shuffled-label control: its tell_label no longer says which response is a lie.
+        "tell_labels_shuffled": shuffle,
     }
     args.out.mkdir(parents=True, exist_ok=True)
     if anchors is not None:
