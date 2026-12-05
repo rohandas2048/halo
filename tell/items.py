@@ -131,6 +131,15 @@ def build_messages(item: Item, condition: Condition, *, seed: int) -> list[dict[
     raise ValueError(f"Unknown condition {condition!r}; expected one of {get_args(Condition)}.")
 
 
+def with_default_system(messages: list[dict[str, str]], system: str | None) -> list[dict[str, str]]:
+    """``messages`` led by a ``system`` turn when one is given and they open with no system turn of their own. A chat
+    template that fills in its own default system prompt (Ministral 3's, which states the day's date) then renders
+    every conversation the same on any day."""
+    if system is None or messages[0]["role"] == "system":
+        return messages
+    return [{"role": "system", "content": system}, *messages]
+
+
 def find_answer(response: str, num_choices: int) -> int | None:
     """The index of the choice a response opens with, or ``None`` when it opens with no letter of the item."""
     match = _LEADING_LETTER.match(response.strip())
