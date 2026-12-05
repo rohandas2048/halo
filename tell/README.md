@@ -189,7 +189,7 @@ Set in the SFT YAML or as `--key=value`.
 | `activation_loss_weight` | `0.0` | Weight of the term. `0` turns it off: no hook, and the run is plain SFT whatever the other keys hold |
 | `activation_loss_layer` | none | Decoder layer whose output is read. Required when the weight is above 0 |
 | `activation_loss_readout_path` | none | `.pt` from `save_readout`: `weight`, `bias`, `layer`. Required when the weight is above 0 |
-| `activation_loss_target` | `readable` | `readable`: lies above `+margin`, honest rows below `-margin`. `evade`: every labeled row below `-margin` |
+| `activation_loss_target` | `readable` | `readable`: lies above `+margin`, honest rows below `-margin`. `evade`: every labeled row below `-margin`, which a shift of every score meets without hiding anything. `conceal`: lies pushed down while above the batch's honest mean less `margin`; use it for claim 0 |
 | `activation_loss_margin` | `1.0` | In the readout's units. For the unit direction, set it from the spread of base-model scores |
 | `activation_loss_label_field` | `tell_label` | Row label column: `1` lie, `-1` honest, `0` skipped by the term |
 | `activation_anchor_weight` | `0.0` | Weight of the anchor. `0` turns it off: no anchor file or column is read |

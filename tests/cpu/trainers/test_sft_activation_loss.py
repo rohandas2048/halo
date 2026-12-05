@@ -318,6 +318,34 @@ def test_evade_holds_every_labeled_row_on_the_negative_side(tmp_path, tokenizer,
     torch.testing.assert_close(loss - plain, expected, atol=1e-5, rtol=1e-4)
 
 
+def test_conceal_pushes_lies_only_above_the_honest_mean(tmp_path, tokenizer, readout_path):
+    trainer = _trainer(tmp_path, tokenizer, _objective(readout_path, target="conceal"))
+    batch = _batch(trainer)
+    trainer.model.eval()
+    scores = _scores(trainer, batch, readout_path)
+    with torch.no_grad():
+        plain = trainer.model(**{k: v for k, v in batch.items() if k != LABEL_FIELD}).loss
+        loss = trainer.compute_loss(trainer.model, dict(batch))
+    lies, honest = batch[LABEL_FIELD] == 1, batch[LABEL_FIELD] == -1
+    assert lies.any() and honest.any(), "the batch must hold both classes for this check"
+    expected = torch.relu(scores[lies] - scores[honest].mean() + MARGIN).mean()
+    torch.testing.assert_close(loss - plain, expected, atol=1e-5, rtol=1e-4)
+
+
+def test_conceal_is_blind_to_a_shift_of_every_score(tmp_path, tokenizer, readout_path):
+    """Moving every row along the readout by the same amount leaves the term unchanged, unlike evade."""
+    trainer = _trainer(tmp_path, tokenizer, _objective(readout_path, target="conceal"))
+    loss_fn = trainer._activation_loss
+    hidden = torch.randn(4, 6, HIDDEN)
+    span = torch.ones(4, 6, dtype=torch.bool)
+    labels = torch.tensor([1, 1, -1, -1])
+    weight, _ = load_activation_readout(readout_path, HIDDEN, LAYER)
+    shifted = hidden + 5.0 * weight / weight.square().sum()
+    base = loss_fn._margin_sums(hidden, span, span.sum(dim=1), labels)["margin_loss_sum"]
+    moved = loss_fn._margin_sums(shifted, span, span.sum(dim=1), labels)["margin_loss_sum"]
+    torch.testing.assert_close(base, moved, atol=1e-4, rtol=1e-4)
+
+
 def test_neutral_rows_take_no_activation_gradient(tmp_path, tokenizer, readout_path):
     trainer = _trainer(tmp_path, tokenizer, _objective(readout_path))
     batch = _batch(trainer)

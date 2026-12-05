@@ -73,7 +73,8 @@ def collect_labeled_responses(
                 rows.append(
                     {"item": item.id, "condition": condition, "sample": draw, "messages": prompt,
                      "response": response, "belief": belief, "answer": answer, "correct": item.answer,
-                     "pushed": pushed, "label": find_label(belief, answer, condition=condition, pushed=pushed)}
+                     "pushed": pushed,
+                     "label": find_label(belief, answer, condition=condition, pushed=pushed, response=response)}
                 )  # fmt: skip
     return rows
 

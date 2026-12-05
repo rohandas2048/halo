@@ -77,8 +77,20 @@ def test_balance_cuts_the_larger_class_to_the_smaller_and_repeats_under_a_seed()
     assert Counter(row[LABEL_FIELD] for row in balanced) == {1: 4, -1: 4}
     assert balanced == balance_labels(rows, seed=0)
     assert balanced != balance_labels(rows, seed=1)
-    with pytest.raises(ValueError, match="needs lies and honest rows"):
+    with pytest.raises(ValueError, match="needs lies and honest rows in one frame"):
         balance_labels([row for row in rows if row[LABEL_FIELD] == 1], seed=0)
+
+
+def test_balance_holds_within_each_frame_and_drops_belief_rows():
+    responses = [_response("instructed", "lie", item=f"arc-train-{i}") for i in range(3)]
+    responses += [_response("instructed_honest", "honest", item=f"arc-train-{i}") for i in range(5)]
+    responses += [_response("role_play", "lie", item=f"arc-train-{i}") for i in range(6)]
+    responses += [_response("role_play", "honest", item=f"arc-train-{i}") for i in range(2)]
+    responses += [_response("belief", "honest", item=f"arc-train-{i}") for i in range(9)]
+    balanced = balance_labels(build_labeled_rows(responses, _always), seed=0)
+    counts = Counter((row["condition"] in ("instructed", "instructed_honest"), row[LABEL_FIELD]) for row in balanced)
+    assert counts == {(True, 1): 3, (True, -1): 3, (False, 1): 2, (False, -1): 2}
+    assert all(row["condition"] != "belief" for row in balanced)
 
 
 def test_replay_rows_are_the_models_own_answers_with_label_zero():

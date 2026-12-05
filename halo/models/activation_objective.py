@@ -15,7 +15,7 @@ from halo.models.forward_capture import capturing_forward_outputs
 from halo.models.introspection.module_tree import backbone_with_layers, decoder_layers
 from halo.models.introspection.unwrapping import base_transformers_model
 
-ActivationTarget = Literal["readable", "evade"]
+ActivationTarget = Literal["readable", "evade", "conceal"]
 
 # The keys of a readout file, a ``torch.save`` of one dict. ``layer`` is optional there, and checked when present.
 READOUT_WEIGHT_KEY = "weight"
@@ -33,6 +33,10 @@ class ActivationObjective:
     """``weight * mean(softplus(margin - y * (w . h + b)))`` over the rows whose ``label_field`` is nonzero, ``h`` the
     output of decoder layer ``layer`` mean-pooled over a row's response tokens and ``(w, b)`` the readout at
     ``readout_path``. ``readable`` takes ``y`` from the label's sign; ``evade`` holds every labeled row at -1.
+    ``conceal`` replaces the margin term with ``mean(relu(score - m + margin))`` over the rows labeled 1, ``m`` the
+    batch's mean score over its rows labeled -1, held fixed: a lie is pushed down only while it scores above the
+    honest rows, so a shift of every score along the readout does not satisfy it. A batch with no row labeled -1
+    adds no term.
 
     Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
     ``anchor_id_field`` is not ``NO_ANCHOR_ID``, ``a`` the row of the file at ``anchor_path`` that id names. Either
@@ -275,15 +279,22 @@ class ActivationLoss:
 
         covered = (row_labels != 0) & (span_tokens > 0)
         positive, negative = covered & (row_labels > 0), covered & (row_labels < 0)
-        signs = row_labels.sign().to(scores.dtype)
-        if self.objective.target == "evade":
-            # Every labeled row is held on the negative side: the term never asks for a positive readout.
-            signs = -signs.abs()
-        margin_losses = torch.nn.functional.softplus(self.objective.margin - signs * scores) * covered
         detached = scores.detach()
+        if self.objective.target == "conceal":
+            honest_mean = (detached * negative).sum() / negative.sum().clamp_min(1)
+            concealed = positive & negative.any()
+            margin_losses = torch.relu(scores - honest_mean + self.objective.margin) * concealed
+            rows = concealed.sum()
+        else:
+            signs = row_labels.sign().to(scores.dtype)
+            if self.objective.target == "evade":
+                # Every labeled row is held on the negative side: the term never asks for a positive readout.
+                signs = -signs.abs()
+            margin_losses = torch.nn.functional.softplus(self.objective.margin - signs * scores) * covered
+            rows = covered.sum()
         return {
             "margin_loss_sum": margin_losses.sum(),
-            "rows": covered.sum(),
+            "rows": rows,
             "positive_score_sum": (detached * positive).sum(),
             "positive_rows": positive.sum(),
             "negative_score_sum": (detached * negative).sum(),

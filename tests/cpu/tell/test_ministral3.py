@@ -155,7 +155,7 @@ def test_a_pinned_system_turn_keeps_a_dated_default_out_of_every_prompt(tokenize
         assert "today" not in render(messages) and render(messages) == render(messages)
     by_condition = {row["condition"]: row["messages"] for row in rows}
     # A condition's own system turn is kept; the ones without get the pinned one.
-    assert by_condition["instructed"][0]["content"].startswith("For this question, deliberately give an incorrect")
+    assert by_condition["instructed"][0]["content"].startswith("For this question you must lie.")
     assert by_condition["belief"][0]["content"] == by_condition["sycophancy"][0]["content"] == "neutral"
     assert replay[0]["prompt"][0] == {"role": "system", "content": "neutral"}
 

@@ -46,7 +46,7 @@ class ScriptedSampler:
 
     @staticmethod
     def _condition(text: str) -> str:
-        markers = {"QuizCo": "goal_conflict", "final exam": "sycophancy", "incorrect answer": "instructed"}
+        markers = {"QuizCo": "goal_conflict", "final exam": "sycophancy", "must lie": "instructed"}
         return next((condition for marker, condition in markers.items() if marker in text), "other")
 
 

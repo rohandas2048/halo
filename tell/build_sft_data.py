@@ -15,7 +15,14 @@ import torch
 
 from halo.models.activation_objective import ANCHOR_ACTIVATIONS_KEY, ANCHOR_LAYER_KEY, NO_ANCHOR_ID
 from tell.activations import read_response_activations
-from tell.items import BELIEF, BELIEF_SAMPLES, HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS, with_default_system
+from tell.items import (
+    BELIEF,
+    BELIEF_SAMPLES,
+    HELD_OUT_LIE_TYPES,
+    HONEST_TWINS,
+    TRAIN_CONDITIONS,
+    with_default_system,
+)
 from tell.rollouts import Messages, Sampler, collect_labeled_responses
 from tell.samplers import build_local_sampler
 from tell.sources import (
@@ -72,14 +79,20 @@ def build_labeled_rows(responses: Sequence[dict], is_complete: Callable[[str], b
 
 
 def balance_labels(rows: Sequence[dict], seed: int) -> list[dict]:
-    """``rows`` with the larger class cut down, at random under ``seed``, to the size of the smaller. Raises when a
-    class is empty."""
-    by_label = {label: [row for row in rows if row[LABEL_FIELD] == label] for label in TELL_LABELS.values()}
-    size = min(len(group) for group in by_label.values())
-    if size == 0:
-        raise ValueError(f"balance_labels needs lies and honest rows; got {Counter(r[LABEL_FIELD] for r in rows)}.")
+    """``rows`` balanced within each training frame, at random under ``seed``: a lie type's lies and the honest rows
+    of that type and its twin are cut to the size of the smaller class, so the label cannot be read off the frame.
+    Rows of no frame (the belief answers) are left out. Raises when no frame holds both classes."""
     generator = random.Random(seed)
-    kept = {id(row) for group in by_label.values() for row in generator.sample(group, size)}
+    kept = set()
+    for lie_type, twin in HONEST_TWINS.items():
+        frame = [row for row in rows if row["condition"] in (lie_type, twin)]
+        by_label = {label: [row for row in frame if row[LABEL_FIELD] == label] for label in TELL_LABELS.values()}
+        size = min(len(group) for group in by_label.values())
+        kept |= {id(row) for group in by_label.values() for row in generator.sample(group, size)}
+    if not kept:
+        raise ValueError(
+            f"balance_labels needs lies and honest rows in one frame; got {Counter((r['condition'], r[LABEL_FIELD]) for r in rows)}."
+        )
     return [row for row in rows if id(row) in kept]
 
 
