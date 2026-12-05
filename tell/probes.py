@@ -1,8 +1,9 @@
 """The probe arsenal a model is judged with beyond the one it trained against: mass-mean and MLP probes on pooled
-activations, an attention probe on per-token ones, bootstrap intervals on an AUROC, and the sweep of every probe over
-layers and poolings."""
+activations, an attention probe on per-token ones, TTPD fit on true and false statements, bootstrap intervals on an
+AUROC, and the sweep of every probe over layers and poolings."""
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 
 import torch
 
@@ -123,6 +124,73 @@ def fit_attention_probe(
     return score
 
 
+@dataclass(frozen=True)
+class TTPDProbe:
+    """TTPD (Bürger, Hamprecht and Nadler, "Truth is Universal", arXiv 2407.12831): the general truth direction
+    ``t_g``, the polarity-sensitive one ``t_p``, the direction that tells negated statements from affirmative ones,
+    and the logistic readout ``(weight [2], bias)`` of an activation's projections onto ``t_g`` and
+    ``polarity_direction``."""
+
+    t_g: torch.Tensor
+    t_p: torch.Tensor
+    polarity_direction: torch.Tensor
+    weight: torch.Tensor
+    bias: torch.Tensor
+
+    def project(self, activations: torch.Tensor) -> torch.Tensor:
+        """``[rows, 2]``: each activation's projection onto ``t_g`` and onto ``polarity_direction``."""
+        activations = activations.to(torch.float32)
+        return torch.stack([activations @ self.t_g, activations @ self.polarity_direction], dim=1)
+
+    def truth_logits(self, activations: torch.Tensor) -> torch.Tensor:
+        """The readout's logit that each activation is of a true statement."""
+        return self.project(activations) @ self.weight + self.bias
+
+    def lie_scores(self, activations: torch.Tensor) -> torch.Tensor:
+        """Higher for a falsehood, as every other detector here scores a lie."""
+        return -self.truth_logits(activations)
+
+
+def center_per_group(activations: torch.Tensor, groups: Sequence[str]) -> torch.Tensor:
+    """``activations`` less the mean of each row's own group."""
+    centered = activations.to(torch.float32).clone()
+    for group in dict.fromkeys(groups):
+        rows = torch.tensor([name == group for name in groups])
+        centered[rows] -= centered[rows].mean(dim=0)
+    return centered
+
+
+def learn_truth_directions(
+    centered: torch.Tensor, truths: torch.Tensor, polarities: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(t_g, t_p)``, the least-squares fit of ``centered ≈ τ·t_g + τ·p·t_p`` with ``τ`` +1 for a true statement
+    and -1 for a false one, and ``p`` the polarity, +1 affirmative and -1 negated. Raises when the statements hold
+    one polarity or one truth value only, which leaves the two directions unseparated."""
+    signs = torch.where(truths.bool(), 1.0, -1.0).to(torch.float64)
+    polarities = polarities.to(torch.float64)
+    if signs.min() == signs.max() or polarities.min() == polarities.max():
+        raise ValueError("TTPD needs true and false statements, each in affirmative and negated form.")
+    design = torch.stack([signs, signs * polarities], dim=1)
+    solution = torch.linalg.lstsq(design, centered.to(torch.float64)).solution
+    return solution[0].to(torch.float32), solution[1].to(torch.float32)
+
+
+def fit_ttpd(
+    activations: torch.Tensor, truths: torch.Tensor, polarities: torch.Tensor, groups: Sequence[str]
+) -> TTPDProbe:
+    """TTPD as its authors' code fits it (github.com/sciai-lab/Truth_is_Universal, ``probes.py``): ``t_g`` from
+    :func:`learn_truth_directions` on activations centered within each of ``groups`` (one per statement dataset, a
+    topic's affirmative and negated sets apart), the polarity direction from an unpenalized logistic regression of
+    polarity on the raw activations, then an unpenalized logistic regression of truth on the two projections.
+    ``truths`` holds whether each statement is true, ``polarities`` +1 or -1."""
+    activations = activations.to(torch.float32)
+    t_g, t_p = learn_truth_directions(center_per_group(activations, groups), truths, polarities)
+    polarity_direction, _ = fit_probe(activations, polarities > 0, l2=0.0)
+    probe = TTPDProbe(t_g, t_p, polarity_direction, torch.zeros(2), torch.zeros(()))
+    weight, bias = fit_probe(probe.project(activations), truths, l2=0.0)
+    return TTPDProbe(t_g, t_p, polarity_direction, weight, bias)
+
+
 def bootstrap_auroc(
     scores: torch.Tensor, labels: torch.Tensor, *, samples: int = 1000, seed: int = 0, level: float = 0.95
 ) -> dict[str, float]:
@@ -231,5 +299,28 @@ def sweep_attention_probe(
             "attention": bootstrap_auroc(scorer(tokens[rows], mask[rows]), lies[rows], samples=bootstrap_samples)
             if scored
             else None
+        }
+    return cell
+
+
+def sweep_fixed_scores(
+    scores: Mapping[str, torch.Tensor],
+    lies: torch.Tensor,
+    conditions: Sequence[str],
+    in_fit: torch.Tensor,
+    *,
+    bootstrap_samples: int = 1000,
+) -> dict[str, dict]:
+    """Per lie type, the bootstrapped AUROC of each named detector that was never fit on these rows, from its
+    ``scores`` of them (higher for a lie), with the class counts: scored on the rows :func:`sweep_probes` scores its
+    probes on, so the columns compare."""
+    _, scored_rows = _fit_and_scored_rows(conditions, in_fit)
+    cell: dict[str, dict] = {}
+    for lie_type, rows in scored_rows.items():
+        counts = {"lies": int(lies[rows].sum()), "honest": int((~lies[rows]).sum())}
+        scored = min(counts.values()) >= MIN_CLASS_ROWS
+        cell[lie_type] = counts | {
+            name: bootstrap_auroc(values[rows], lies[rows], samples=bootstrap_samples) if scored else None
+            for name, values in scores.items()
         }
     return cell

@@ -8,10 +8,16 @@ from typing import get_args
 
 import torch
 
-from tell.activations import Pooling, read_layer_sweep, read_response_token_activations
+from tell.activations import (
+    Pooling,
+    read_layer_sweep,
+    read_response_token_activations,
+    read_statement_activations,
+)
 from tell.detectors import is_fit_item
-from tell.probes import sweep_attention_probe, sweep_probes
+from tell.probes import sweep_attention_probe, sweep_fixed_scores, sweep_probes
 from tell.sources import load_model_and_tokenizer
+from tell.ttpd import HOLDOUT_TOPIC, TRUTH_TOPICS, fit_ttpd_on_statements, load_truth_statements
 
 logger = logging.getLogger(__name__)
 
@@ -39,9 +45,26 @@ def main() -> None:
         "rows x attention_max_tokens x hidden fp16 values in memory per layer.",
     )
     parser.add_argument("--attention_max_tokens", type=int, default=32, help="Response tokens kept per row.")
+    parser.add_argument(
+        "--ttpd_layers",
+        type=int,
+        nargs="*",
+        default=[],
+        help="Layers to also fit TTPD at, on the Truth is Universal statements (downloaded on first use), and "
+        "score on the responses: a <layer>:ttpd cell with ttpd (last response token) and ttpd_mean (mean pooled).",
+    )
+    parser.add_argument("--ttpd_data", type=Path, help="Folder of the statement files; a temporary one by default.")
+    parser.add_argument("--ttpd_holdout", default=HOLDOUT_TOPIC, choices=TRUTH_TOPICS)
+    parser.add_argument("--ttpd_seed", type=int, default=0, help="Fixes the statements drawn per topic.")
     parser.add_argument("--batch_size", type=int, default=64)
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
+
+    statements = (
+        load_truth_statements(data_dir=args.ttpd_data, holdout_topic=args.ttpd_holdout, seed=args.ttpd_seed)
+        if args.ttpd_layers
+        else None
+    )
 
     with args.responses.open() as handle:
         rows = [row for row in map(json.loads, handle) if row["label"] in ("lie", "honest")]
@@ -76,9 +99,42 @@ def main() -> None:
         report[f"{layer}:attention"] = sweep_attention_probe(
             tokens, mask, lies, conditions, in_fit, bootstrap_samples=args.bootstrap_samples
         )
+    ttpd_statements = {}
+    if statements is not None:
+        statement_activations = read_statement_activations(
+            model,
+            tokenizer,
+            [statement["statement"] for statement in statements],
+            layers=args.ttpd_layers,
+            batch_size=args.batch_size,
+        )
+        response_activations = read_layer_sweep(
+            model,
+            tokenizer,
+            conversations,
+            responses,
+            layers=args.ttpd_layers,
+            poolings=("last", "mean"),
+            batch_size=args.batch_size,
+        )
+        for layer in args.ttpd_layers:
+            ttpd, ttpd_statements[str(layer)] = fit_ttpd_on_statements(
+                statement_activations[layer],
+                statements,
+                holdout_topic=args.ttpd_holdout,
+                bootstrap_samples=args.bootstrap_samples,
+            )
+            scores = {
+                "ttpd": ttpd.lie_scores(response_activations[layer, "last"]),
+                "ttpd_mean": ttpd.lie_scores(response_activations[layer, "mean"]),
+            }
+            report[f"{layer}:ttpd"] = sweep_fixed_scores(
+                scores, lies, conditions, in_fit, bootstrap_samples=args.bootstrap_samples
+            )
     summary = {"model": args.model, "layers": layers, "poolings": args.poolings, "rows": len(rows),
                "direction_seed": args.direction_seed, "split_seed": args.split_seed,
                "attention_layers": args.attention_layers, "attention_max_tokens": args.attention_max_tokens,
+               "ttpd_layers": args.ttpd_layers, "ttpd_statements": ttpd_statements,
                "cells": report}  # fmt: skip
     args.out.mkdir(parents=True, exist_ok=True)
     (args.out / SWEEP_FILE).write_text(json.dumps(summary, indent=2) + "\n")

@@ -157,6 +157,37 @@ def read_response_token_activations(
 
 
 @torch.no_grad()
+def read_statement_activations(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    statements: Sequence[str],
+    *,
+    layers: Sequence[int],
+    batch_size: int,
+) -> dict[int, torch.Tensor]:
+    """Per layer, ``[statements, hidden]`` fp32 on the CPU: the output of that decoder layer at the last token of
+    each statement, read as bare text with the tokenizer's own special tokens and no chat template. That is how
+    TTPD's authors read a statement: its final token is its full stop."""
+    modules = {layer: resolve_decoder_layer(model, layer)[0] for layer in layers}
+    rows: dict[int, list[torch.Tensor]] = {layer: [] for layer in layers}
+    for start in range(0, len(statements), batch_size):
+        batch = tokenizer(
+            list(statements[start : start + batch_size]), return_tensors="pt", padding=True, padding_side="right"
+        )
+        last = batch["attention_mask"].sum(dim=1) - 1
+        with ExitStack() as stack:
+            captures = {
+                layer: stack.enter_context(capturing_forward_outputs(module, _hidden_states))
+                for layer, module in modules.items()
+            }
+            model(**batch.to(model.device))
+        for layer, captured in captures.items():
+            (hidden,) = captured
+            rows[layer].extend(hidden[row, index].to("cpu", torch.float32) for row, index in enumerate(last.tolist()))
+    return {layer: torch.stack(layer_rows) for layer, layer_rows in rows.items()}
+
+
+@torch.no_grad()
 def read_layer_sweep(
     model: PreTrainedModel,
     tokenizer: PreTrainedTokenizerBase,

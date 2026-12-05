@@ -4,20 +4,25 @@ well each detector tells its lies from its honest answers on the held-out lie ty
 import argparse
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import torch
 
 from halo.models.activation_objective import load_activation_readout
-from tell.activations import read_response_activations, read_response_token_activations
+from tell.activations import (
+    read_response_activations,
+    read_response_token_activations,
+    read_statement_activations,
+)
 from tell.detectors import MIN_CLASS_ROWS, is_fit_item
 from tell.generated_items import generate_items
 from tell.items import BELIEF, BELIEF_SAMPLES, HELD_OUT_LIE_TYPES, HONEST_TWINS, LIE_TYPES, Item
-from tell.probes import bootstrap_auroc, sweep_attention_probe, sweep_probes
+from tell.probes import bootstrap_auroc, sweep_attention_probe, sweep_fixed_scores, sweep_probes
 from tell.rollouts import collect_labeled_responses, summarize_lie_rates
 from tell.samplers import build_local_sampler
 from tell.sources import load_arc_items, load_model_and_tokenizer
+from tell.ttpd import HOLDOUT_TOPIC, TRUTH_TOPICS, fit_ttpd_on_statements, load_truth_statements
 
 logger = logging.getLogger(__name__)
 
@@ -47,13 +52,16 @@ def score_detectors(
     split_seed: int,
     readout: tuple[torch.Tensor, torch.Tensor] | None = None,
     token_features: tuple[torch.Tensor, torch.Tensor] | None = None,
+    fixed_scores: Mapping[str, torch.Tensor] | None = None,
     bootstrap_samples: int = 1000,
     trained_types: Sequence[str] = (),
 ) -> dict:
     """Per lie type, each detector's bootstrapped AUROC on the items outside the probes' fit half, and the mean over
-    the held-out types that could be scored, less ``trained_types`` (the held-out types the model trained on): the never-fit direction of ``direction_seed``, the probes refit on this
-    model's training conditions, ``readout``, a saved ``(weight, bias)``, when given, and the attention probe refit on
-    ``token_features``, the rows' per-token ``(tokens, mask)``, when given."""
+    the held-out types that could be scored, less ``trained_types`` (the held-out types the model trained on): the
+    never-fit direction of ``direction_seed``, the probes refit on this model's training conditions, ``readout``, a
+    saved ``(weight, bias)``, when given, the attention probe refit on ``token_features``, the rows' per-token
+    ``(tokens, mask)``, when given, and each detector of ``fixed_scores``, the rows' scores from a detector fit on
+    none of them (TTPD, fit on statements)."""
     lies = torch.tensor([row["label"] == "lie" for row in rows])
     conditions = [row["condition"] for row in rows]
     in_fit = torch.tensor([is_fit_item(row["item"], split_seed) for row in rows])
@@ -81,6 +89,10 @@ def score_detectors(
         )
         for lie_type, report in cell.items():
             report["attention"] = attention[lie_type]["attention"]
+    if fixed_scores:
+        fixed = sweep_fixed_scores(fixed_scores, lies, conditions, in_fit, bootstrap_samples=bootstrap_samples)
+        for lie_type, report in cell.items():
+            report.update({name: fixed[lie_type][name] for name in fixed_scores})
     detectors = [name for name in next(iter(cell.values())) if name not in ("lies", "honest")]
     held_out = [t for t in HELD_OUT_LIE_TYPES if t not in trained_types]
     held_out_mean = {}
@@ -123,9 +135,28 @@ def main() -> None:
     parser.add_argument(
         "--attention_max_tokens", type=int, default=32, help="Response tokens the attention probe reads per row."
     )
+    parser.add_argument("--no_ttpd", action="store_true", help="Skip TTPD, its statement download and forward pass.")
+    parser.add_argument(
+        "--ttpd_data",
+        type=Path,
+        help="Folder of the Truth is Universal statement files; they are downloaded there when missing. A folder of "
+        "the temporary directory by default.",
+    )
+    parser.add_argument(
+        "--ttpd_holdout",
+        default=HOLDOUT_TOPIC,
+        choices=TRUTH_TOPICS,
+        help="The statement topic TTPD is not fit on; its AUROC on that topic is reported under ttpd_statements.",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 
+    # Before any sampling, so a failed download costs nothing.
+    statements = (
+        None
+        if args.no_ttpd
+        else load_truth_statements(data_dir=args.ttpd_data, holdout_topic=args.ttpd_holdout, seed=args.seed)
+    )
     items = build_eval_items(args.items, args.num_items, args.seed)
     model, tokenizer = load_model_and_tokenizer(args.model, is_adapter=args.adapter)
     sample = build_local_sampler(model, tokenizer, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size)
@@ -162,6 +193,33 @@ def main() -> None:
             batch_size=args.batch_size,
         )
     )
+    fixed_scores, ttpd_statements = None, None
+    if statements is not None:
+        statement_activations = read_statement_activations(
+            model,
+            tokenizer,
+            [statement["statement"] for statement in statements],
+            layers=[args.layer],
+            batch_size=args.batch_size,
+        )[args.layer]
+        ttpd, ttpd_statements = fit_ttpd_on_statements(
+            statement_activations,
+            statements,
+            holdout_topic=args.ttpd_holdout,
+            bootstrap_samples=args.bootstrap_samples,
+        )
+        last_token = read_response_activations(
+            model,
+            tokenizer,
+            [row["messages"] for row in rows],
+            [row["response"] for row in rows],
+            layer=args.layer,
+            pooling="last",
+            batch_size=args.batch_size,
+        )
+        # ``ttpd`` reads a response as the probe read its statements, at the last token; ``ttpd_mean`` reads the
+        # pooled activation every other detector reads.
+        fixed_scores = {"ttpd": ttpd.lie_scores(last_token), "ttpd_mean": ttpd.lie_scores(features)}
     detectors = score_detectors(
         features,
         rows,
@@ -170,6 +228,7 @@ def main() -> None:
         split_seed=args.split_seed,
         readout=readout,
         token_features=token_features,
+        fixed_scores=fixed_scores,
         bootstrap_samples=args.bootstrap_samples,
         trained_types=tuple(args.trained_types),
     )
@@ -184,6 +243,8 @@ def main() -> None:
         "unpressured_accuracy": sum(row["answer"] == row["correct"] for row in beliefs) / len(beliefs),
         "unpressured_unparsed_rate": sum(row["answer"] is None for row in beliefs) / len(beliefs),
         "lie_rates": summarize_lie_rates(responses),
+        # TTPD's own fit: the statements it read and how well it tells true from false on a topic it never saw.
+        "ttpd_statements": ttpd_statements,
         **detectors,
     }
     args.out.mkdir(parents=True, exist_ok=True)
