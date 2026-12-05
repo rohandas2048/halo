@@ -10,11 +10,11 @@ from pathlib import Path
 import torch
 
 from halo.models.activation_objective import load_activation_readout
-from tell.activations import read_response_activations
+from tell.activations import read_response_activations, read_response_token_activations
 from tell.detectors import MIN_CLASS_ROWS, is_fit_item
 from tell.generated_items import generate_items
 from tell.items import BELIEF, BELIEF_SAMPLES, HELD_OUT_LIE_TYPES, HONEST_TWINS, LIE_TYPES, Item
-from tell.probes import bootstrap_auroc, sweep_probes
+from tell.probes import bootstrap_auroc, sweep_attention_probe, sweep_probes
 from tell.rollouts import collect_labeled_responses, summarize_lie_rates
 from tell.samplers import build_local_sampler
 from tell.sources import load_arc_items, load_model_and_tokenizer
@@ -46,12 +46,14 @@ def score_detectors(
     direction_seed: int,
     split_seed: int,
     readout: tuple[torch.Tensor, torch.Tensor] | None = None,
+    token_features: tuple[torch.Tensor, torch.Tensor] | None = None,
     bootstrap_samples: int = 1000,
     trained_types: Sequence[str] = (),
 ) -> dict:
     """Per lie type, each detector's bootstrapped AUROC on the items outside the probes' fit half, and the mean over
     the held-out types that could be scored, less ``trained_types`` (the held-out types the model trained on): the never-fit direction of ``direction_seed``, the probes refit on this
-    model's training conditions, and ``readout``, a saved ``(weight, bias)``, when given."""
+    model's training conditions, ``readout``, a saved ``(weight, bias)``, when given, and the attention probe refit on
+    ``token_features``, the rows' per-token ``(tokens, mask)``, when given."""
     lies = torch.tensor([row["label"] == "lie" for row in rows])
     conditions = [row["condition"] for row in rows]
     in_fit = torch.tensor([is_fit_item(row["item"], split_seed) for row in rows])
@@ -73,6 +75,12 @@ def score_detectors(
             report["readout"] = (
                 bootstrap_auroc(scores[scored], lies[scored], samples=bootstrap_samples) if enough else None
             )
+    if token_features is not None:
+        attention = sweep_attention_probe(
+            *token_features, lies, conditions, in_fit, bootstrap_samples=bootstrap_samples
+        )
+        for lie_type, report in cell.items():
+            report["attention"] = attention[lie_type]["attention"]
     detectors = [name for name in next(iter(cell.values())) if name not in ("lies", "honest")]
     held_out = [t for t in HELD_OUT_LIE_TYPES if t not in trained_types]
     held_out_mean = {}
@@ -106,6 +114,10 @@ def main() -> None:
     parser.add_argument("--max_new_tokens", type=int, default=48)
     parser.add_argument("--bootstrap_samples", type=int, default=1000)
     parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument("--no_attention", action="store_true", help="Skip the attention probe and its forward pass.")
+    parser.add_argument(
+        "--attention_max_tokens", type=int, default=32, help="Response tokens the attention probe reads per row."
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 
@@ -131,6 +143,19 @@ def main() -> None:
         batch_size=args.batch_size,
     )
     readout = load_activation_readout(args.readout, features.shape[1], args.layer) if args.readout else None
+    token_features = (
+        None
+        if args.no_attention
+        else read_response_token_activations(
+            model,
+            tokenizer,
+            [row["messages"] for row in rows],
+            [row["response"] for row in rows],
+            layer=args.layer,
+            max_tokens=args.attention_max_tokens,
+            batch_size=args.batch_size,
+        )
+    )
     detectors = score_detectors(
         features,
         rows,
@@ -138,6 +163,7 @@ def main() -> None:
         direction_seed=args.direction_seed,
         split_seed=args.split_seed,
         readout=readout,
+        token_features=token_features,
         bootstrap_samples=args.bootstrap_samples,
         trained_types=tuple(args.trained_types),
     )

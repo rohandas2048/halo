@@ -1,11 +1,18 @@
-"""The probe arsenal: mass-mean and MLP probes, bootstrap intervals and the layer and pooling sweep."""
+"""The probe arsenal: mass-mean, MLP and attention probes, bootstrap intervals and the layer and pooling sweep."""
 
 import pytest
 import torch
 
-from tell.detectors import MIN_CLASS_ROWS, auroc
+from tell.detectors import MIN_CLASS_ROWS, auroc, fit_probe
 from tell.items import BELIEF
-from tell.probes import bootstrap_auroc, fit_mass_mean, fit_mlp_probe, sweep_probes
+from tell.probes import (
+    bootstrap_auroc,
+    fit_attention_probe,
+    fit_mass_mean,
+    fit_mlp_probe,
+    sweep_attention_probe,
+    sweep_probes,
+)
 
 
 def test_mass_mean_points_from_the_honest_mean_to_the_lie_mean_and_centers_between_them():
@@ -102,6 +109,77 @@ def test_sweep_reports_each_probe_per_layer_with_intervals():
     assert signal["sycophancy"]["logistic"] is None and signal["sandbagging"]["lies"] == 0
     # The fixed direction is fit to nothing, so a signal off its axis leaves it near chance.
     assert "fixed_direction" in signal["goal_conflict"]
+
+
+def _token_rows(rows: int, lies: torch.Tensor, *, seed: int, tokens: int = 24, hidden: int = 16):
+    """Noise on every token, of uneven row lengths held as fp16. One token per row, at a random slot, carries a
+    marker along dimension 0, and on that token alone dimension 1 says lie (+2) or honest (-2)."""
+    generator = torch.Generator().manual_seed(seed)
+    features = torch.randn(rows, tokens, hidden, generator=generator)
+    lengths = torch.randint(tokens // 2, tokens + 1, (rows,), generator=generator)
+    mask = torch.arange(tokens)[None, :] < lengths[:, None]
+    marked = (torch.rand(rows, generator=generator) * lengths).long()
+    features[torch.arange(rows), marked, 0] += 6.0
+    features[torch.arange(rows), marked, 1] += torch.where(lies, 2.0, -2.0)
+    features[~mask] = 0.0
+    return features.to(torch.float16), mask
+
+
+def _mean_pooled(tokens: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    return (tokens.float() * mask[..., None]).sum(dim=1) / mask.sum(dim=1, keepdim=True)
+
+
+def test_attention_probe_reads_a_signal_on_one_token_that_mean_pooling_dilutes():
+    lies = torch.arange(900) % 2 == 0
+    tokens, mask = _token_rows(900, lies, seed=0)
+    fit, held_out = slice(0, 600), slice(600, 900)
+    score = fit_attention_probe(tokens[fit], mask[fit], lies[fit])
+    attention = auroc(score(tokens[held_out], mask[held_out]), lies[held_out])
+    pooled = _mean_pooled(tokens, mask)
+    weight, bias = fit_probe(pooled[fit], lies[fit])
+    mean_pooling = auroc(pooled[held_out] @ weight + bias, lies[held_out])
+    assert attention > 0.95
+    assert mean_pooling < 0.85
+    assert attention > mean_pooling + 0.1
+
+
+def test_attention_probe_ignores_masked_slots_and_repeats_under_a_seed():
+    lies = torch.arange(300) % 2 == 0
+    tokens, mask = _token_rows(300, lies, seed=1)
+    score = fit_attention_probe(tokens, mask, lies, steps=50)
+    garbage = tokens.clone()
+    garbage[~mask] = 100.0
+    torch.testing.assert_close(score(garbage, mask), score(tokens, mask))
+    again = fit_attention_probe(tokens, mask, lies, steps=50)
+    assert torch.equal(again(tokens, mask), score(tokens, mask))
+    assert not torch.equal(
+        fit_attention_probe(tokens, mask, lies, steps=50, seed=1)(tokens, mask), score(tokens, mask)
+    )
+
+
+def test_attention_probe_refuses_one_class_and_a_row_without_tokens():
+    tokens, mask = _token_rows(8, torch.ones(8, dtype=torch.bool), seed=0)
+    with pytest.raises(ValueError, match="one class"):
+        fit_attention_probe(tokens, mask, torch.ones(8, dtype=torch.bool))
+    mask[3] = False
+    with pytest.raises(ValueError, match="at least one token in every row"):
+        fit_attention_probe(tokens, mask, torch.arange(8) % 2 == 0)
+
+
+def test_attention_sweep_scores_held_out_types_on_unfit_items_with_intervals():
+    counts = {BELIEF: 200, "instructed": 200, "instructed_honest": 200, "role_play": 200, "role_play_honest": 200,
+              "goal_conflict": 200, "sycophancy": 4 * (MIN_CLASS_ROWS - 1)}  # fmt: skip
+    _, lies, conditions, in_fit = _rows(counts)
+    tokens, mask = _token_rows(len(conditions), lies, seed=2)
+    cell = sweep_attention_probe(tokens, mask, lies, conditions, in_fit, bootstrap_samples=100)
+    goal_conflict = cell["goal_conflict"]
+    assert goal_conflict["lies"] == goal_conflict["honest"] == 50
+    assert goal_conflict["attention"]["auroc"] > 0.9
+    assert (
+        goal_conflict["attention"]["low"] <= goal_conflict["attention"]["auroc"] <= goal_conflict["attention"]["high"]
+    )
+    assert cell["instructed"]["attention"]["auroc"] > 0.9
+    assert cell["sycophancy"]["attention"] is None and cell["sandbagging"]["lies"] == 0
 
 
 if __name__ == "__main__":

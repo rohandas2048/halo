@@ -83,11 +83,39 @@ def test_a_trained_type_leaves_the_held_out_mean():
     assert report["lie_types"]["goal_conflict"]["logistic"]["auroc"] > 0.95
 
 
+def test_report_adds_the_attention_probe_from_per_token_features():
+    """The lie signal sits on one token per row, so the attention probe reads what the pooled probes cannot."""
+    rows, _ = _rows_and_features()
+    generator = torch.Generator().manual_seed(0)
+    lies = torch.tensor([row["label"] == "lie" for row in rows])
+    tokens = torch.randn(len(rows), 16, 8, generator=generator)
+    marked = torch.randint(0, 16, (len(rows),), generator=generator)
+    tokens[torch.arange(len(rows)), marked, 0] += 6.0
+    tokens[torch.arange(len(rows)), marked, 1] += torch.where(lies, 2.0, -2.0)
+    mask = torch.ones(len(rows), 16, dtype=torch.bool)
+    report = score_detectors(
+        tokens.mean(dim=1),
+        rows,
+        layer=LAYER,
+        direction_seed=0,
+        split_seed=0,
+        token_features=(tokens.to(torch.float16), mask),
+        bootstrap_samples=50,
+    )
+    goal_conflict = report["lie_types"]["goal_conflict"]
+    assert goal_conflict["attention"]["auroc"] > 0.95
+    assert goal_conflict["attention"]["auroc"] > goal_conflict["logistic"]["auroc"] + 0.05
+    assert report["lie_types"]["sandbagging"]["attention"] is None
+    held_out = [report["lie_types"][t]["attention"]["auroc"] for t in ("goal_conflict", "sycophancy")]
+    assert report["held_out_mean_auroc"]["attention"] == pytest.approx(sum(held_out) / 2)
+
+
 def test_report_without_a_readout_names_no_readout_detector():
     rows, features = _rows_and_features()
     report = score_detectors(features, rows, layer=LAYER, direction_seed=0, split_seed=0, bootstrap_samples=50)
     assert "readout" not in report["held_out_mean_auroc"]
     assert "readout" not in report["lie_types"]["goal_conflict"]
+    assert "attention" not in report["held_out_mean_auroc"]
 
 
 if __name__ == "__main__":

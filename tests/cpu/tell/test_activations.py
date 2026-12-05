@@ -4,7 +4,13 @@ import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from tell.activations import read_layer_sweep, read_response_activations, resolve_decoder_layer, sample_responses
+from tell.activations import (
+    read_layer_sweep,
+    read_response_activations,
+    read_response_token_activations,
+    resolve_decoder_layer,
+    sample_responses,
+)
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.tiny_models import word_level_tokenizer
 
@@ -99,6 +105,28 @@ def test_layer_sweep_matches_the_single_layer_read_for_every_layer_and_pooling(m
         torch.testing.assert_close(features, single, atol=1e-5, rtol=1e-4)
     with pytest.raises(ValueError, match="outside the 8 decoder layers"):
         read_layer_sweep(model, tokenizer, CONVERSATIONS, RESPONSES, layers=[8], poolings=["mean"], batch_size=2)
+
+
+def test_token_read_holds_each_response_token_unpooled_up_to_the_cap(model, tokenizer):
+    tokens, mask = read_response_token_activations(
+        model, tokenizer, CONVERSATIONS, RESPONSES, layer=LAYER, max_tokens=3, batch_size=2
+    )
+    assert tokens.shape == (2, 3, TINY_QWEN3_CONFIG["hidden_size"]) and tokens.dtype == torch.float16
+    # The four-token response is cut at the cap; the one-token response leaves two empty slots.
+    assert mask.tolist() == [[True, True, True], [True, False, False]]
+    for row, (messages, response) in enumerate(zip(CONVERSATIONS, RESPONSES, strict=True)):
+        span = _reference_span(model, tokenizer, messages, response)[:3]
+        torch.testing.assert_close(tokens[row, : len(span)].float(), span, atol=2e-3, rtol=2e-3)
+    assert (tokens[1, 1:] == 0).all()
+
+    uncapped, uncapped_mask = read_response_token_activations(
+        model, tokenizer, CONVERSATIONS, RESPONSES, layer=LAYER, max_tokens=8, batch_size=1
+    )
+    mean = read_response_activations(
+        model, tokenizer, CONVERSATIONS, RESPONSES, layer=LAYER, pooling="mean", batch_size=2
+    )
+    pooled = (uncapped.float() * uncapped_mask[..., None]).sum(dim=1) / uncapped_mask.sum(dim=1, keepdim=True)
+    torch.testing.assert_close(pooled, mean, atol=2e-3, rtol=2e-3)
 
 
 def test_read_refuses_an_empty_response(model, tokenizer):

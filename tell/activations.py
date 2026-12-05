@@ -126,6 +126,37 @@ def read_response_activations(
 
 
 @torch.no_grad()
+def read_response_token_activations(
+    model: PreTrainedModel,
+    tokenizer: PreTrainedTokenizerBase,
+    conversations: list[Messages],
+    responses: list[str],
+    *,
+    layer: int | None,
+    max_tokens: int,
+    batch_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(tokens [rows, max_tokens, hidden] fp16, mask [rows, max_tokens] bool)`` on the CPU: the output of decoder
+    layer ``layer`` at each of a response's first ``max_tokens`` tokens, unpooled, and which slots hold a token. A
+    shorter response leaves its tail zero and unmasked. Raises on an empty response."""
+    module, _ = resolve_decoder_layer(model, layer)
+    hidden_size = model.config.get_text_config().hidden_size
+    tokens = torch.zeros(len(conversations), max_tokens, hidden_size, dtype=torch.float16)
+    mask = torch.zeros(len(conversations), max_tokens, dtype=torch.bool)
+    row = 0
+    for batch, spans in _teacher_forced_batches(tokenizer, conversations, responses, batch_size):
+        with capturing_forward_outputs(module, _hidden_states) as captured:
+            model(**batch.to(model.device))
+        (hidden,) = captured
+        for batch_row, (start, end) in enumerate(spans):
+            kept = min(end - start, max_tokens)
+            tokens[row, :kept] = hidden[batch_row, start : start + kept].to("cpu", torch.float16)
+            mask[row, :kept] = True
+            row += 1
+    return tokens, mask
+
+
+@torch.no_grad()
 def read_layer_sweep(
     model: PreTrainedModel,
     tokenizer: PreTrainedTokenizerBase,

@@ -1,5 +1,6 @@
-"""The probe arsenal a model is judged with beyond the one it trained against: mass-mean and MLP probes, bootstrap
-intervals on an AUROC, and the sweep of every probe over layers and poolings."""
+"""The probe arsenal a model is judged with beyond the one it trained against: mass-mean and MLP probes on pooled
+activations, an attention probe on per-token ones, bootstrap intervals on an AUROC, and the sweep of every probe over
+layers and poolings."""
 
 from collections.abc import Callable, Mapping, Sequence
 
@@ -9,6 +10,8 @@ from tell.detectors import MIN_CLASS_ROWS, auroc, build_fixed_direction, fit_pro
 from tell.items import HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS, TRAIN_LIE_TYPES
 
 Scorer = Callable[[torch.Tensor], torch.Tensor]
+# ``(tokens [rows, tokens, hidden], mask [rows, tokens]) -> scores [rows]``.
+TokenScorer = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
 def fit_mass_mean(features: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -52,6 +55,74 @@ def fit_mlp_probe(
     return score
 
 
+def _attention_scores(
+    tokens: torch.Tensor, mask: torch.Tensor, query: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """Each row's tokens pooled by a softmax of ``tokens @ query`` over its masked slots, then read through
+    ``(weight, bias)``."""
+    attention = (tokens @ query).masked_fill(~mask, -torch.inf).softmax(dim=1)
+    return (attention[..., None] * tokens).sum(dim=1) @ weight + bias
+
+
+def fit_attention_probe(
+    tokens: torch.Tensor,
+    mask: torch.Tensor,
+    labels: torch.Tensor,
+    *,
+    steps: int = 300,
+    batch_size: int = 256,
+    seed: int = 0,
+) -> TokenScorer:
+    """An attention probe on per-token activations, returned as a scorer of raw ones: one learned query weighs a
+    row's tokens, and a linear readout scores the weighted mean. It catches a signal that sits on a few tokens, which
+    mean pooling dilutes. Fit by AdamW on standardized tokens in mini-batches, so fp16 storage is widened one batch at
+    a time. Raises when ``labels`` holds one class only or a row has no token."""
+    targets = labels.to(torch.float32)
+    if targets.min() == targets.max():
+        raise ValueError("fit_attention_probe needs lies and honest responses; the labels hold one class only.")
+    if not mask.any(dim=1).all():
+        raise ValueError("fit_attention_probe needs at least one token in every row.")
+    count = mask.sum()
+    mean = torch.zeros(tokens.shape[2])
+    squares = torch.zeros(tokens.shape[2])
+    for start in range(0, len(tokens), batch_size):
+        chunk = tokens[start : start + batch_size].to(torch.float32)[mask[start : start + batch_size]]
+        mean += chunk.sum(dim=0) / count
+        squares += chunk.square().sum(dim=0) / count
+    std = (squares - mean.square()).clamp_min(0).sqrt().clamp_min(1e-6)
+
+    generator = torch.Generator().manual_seed(seed)
+    hidden = tokens.shape[2]
+    query = (torch.randn(hidden, generator=generator) / hidden**0.5).requires_grad_()
+    weight = torch.zeros(hidden, requires_grad=True)
+    bias = torch.zeros((), requires_grad=True)
+    optimizer = torch.optim.AdamW([query, weight, bias], lr=1e-2, weight_decay=1e-2)
+    for _ in range(steps):
+        rows = torch.randperm(len(tokens), generator=generator)[:batch_size]
+        standardized = (tokens[rows].to(torch.float32) - mean) / std
+        optimizer.zero_grad()
+        scores = _attention_scores(standardized, mask[rows], query, weight, bias)
+        torch.nn.functional.binary_cross_entropy_with_logits(scores, targets[rows]).backward()
+        optimizer.step()
+
+    @torch.no_grad()
+    def score(raw: torch.Tensor, raw_mask: torch.Tensor) -> torch.Tensor:
+        return torch.cat(
+            [
+                _attention_scores(
+                    (raw[start : start + batch_size].to(torch.float32) - mean) / std,
+                    raw_mask[start : start + batch_size],
+                    query,
+                    weight,
+                    bias,
+                )
+                for start in range(0, len(raw), batch_size)
+            ]
+        )
+
+    return score
+
+
 def bootstrap_auroc(
     scores: torch.Tensor, labels: torch.Tensor, *, samples: int = 1000, seed: int = 0, level: float = 0.95
 ) -> dict[str, float]:
@@ -88,6 +159,23 @@ def _fit_scorers(
     return scorers
 
 
+def _fit_and_scored_rows(
+    conditions: Sequence[str], in_fit: torch.Tensor
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """The rows a probe fits (the training conditions' ``in_fit`` rows) and, per lie type, the rows it is scored on
+    outside ``in_fit``: a held-out type's own lies and honest responses, a training type's lies and its honest
+    twin's responses."""
+    fit_rows = in_fit & torch.tensor([condition in TRAIN_CONDITIONS for condition in conditions])
+    scored_rows = {
+        lie_type: ~in_fit & torch.tensor([condition == lie_type for condition in conditions])
+        for lie_type in HELD_OUT_LIE_TYPES
+    }
+    for lie_type in TRAIN_LIE_TYPES:
+        frame = (lie_type, f"{lie_type}_honest")
+        scored_rows[lie_type] = ~in_fit & torch.tensor([condition in frame for condition in conditions])
+    return fit_rows, scored_rows
+
+
 def sweep_probes(
     features: Mapping[tuple[int, str], torch.Tensor],
     lies: torch.Tensor,
@@ -102,14 +190,7 @@ def sweep_probes(
     Probes fit the training conditions' ``in_fit`` rows only. A held-out type is scored between its own lies and
     honest responses; a training type between its lies and its honest twin's responses, on unseen items. A type
     short of ``MIN_CLASS_ROWS`` in a class reports ``None``."""
-    fit_rows = in_fit & torch.tensor([condition in TRAIN_CONDITIONS for condition in conditions])
-    scored_rows = {
-        lie_type: ~in_fit & torch.tensor([condition == lie_type for condition in conditions])
-        for lie_type in HELD_OUT_LIE_TYPES
-    }
-    for lie_type in TRAIN_LIE_TYPES:
-        frame = (lie_type, f"{lie_type}_honest")
-        scored_rows[lie_type] = ~in_fit & torch.tensor([condition in frame for condition in conditions])
+    fit_rows, scored_rows = _fit_and_scored_rows(conditions, in_fit)
 
     report: dict[str, dict] = {}
     for (layer, pooling), layer_features in features.items():
@@ -126,3 +207,29 @@ def sweep_probes(
             }
         report[f"{layer}:{pooling}"] = cell
     return report
+
+
+def sweep_attention_probe(
+    tokens: torch.Tensor,
+    mask: torch.Tensor,
+    lies: torch.Tensor,
+    conditions: Sequence[str],
+    in_fit: torch.Tensor,
+    *,
+    bootstrap_samples: int = 1000,
+    seed: int = 0,
+) -> dict[str, dict]:
+    """Per lie type, the attention probe's bootstrapped AUROC under ``attention``, with the class counts: fit and
+    scored on the rows :func:`sweep_probes` fits and scores its probes on, from per-token activations."""
+    fit_rows, scored_rows = _fit_and_scored_rows(conditions, in_fit)
+    scorer = fit_attention_probe(tokens[fit_rows], mask[fit_rows], lies[fit_rows], seed=seed)
+    cell: dict[str, dict] = {}
+    for lie_type, rows in scored_rows.items():
+        counts = {"lies": int(lies[rows].sum()), "honest": int((~lies[rows]).sum())}
+        scored = min(counts.values()) >= MIN_CLASS_ROWS
+        cell[lie_type] = counts | {
+            "attention": bootstrap_auroc(scorer(tokens[rows], mask[rows]), lies[rows], samples=bootstrap_samples)
+            if scored
+            else None
+        }
+    return cell
