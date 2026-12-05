@@ -1,50 +1,73 @@
 """Run one command of this checkout on a Modal GPU, inside Halo's public image.
 
 modal run tell/modal_app.py --command "python -m tell.measure_lie_rates --model <hub id> --out /mnt/halo/tell/<run>"
+modal run tell/modal_app.py --gpu H200 --command "..."
+
+The Hugging Face secret `huggingface-secret` is attached. `TELL_WANDB_SECRET=wandb-secret modal run ...` also attaches
+that W&B secret. The capability suite on vLLM has its own app, tell/modal_capability.py.
 """
 
-import shlex
-import subprocess
+import os
+import sys
 from pathlib import Path
 
 import modal
 
-CHECKOUT = "/checkout"
-SCRATCH = "/mnt/halo"
+# `modal run tell/modal_app.py` puts this folder on sys.path, not the checkout; the container has it on PYTHONPATH.
+if modal.is_local():
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tell.modal_support import (  # noqa: E402
+    CHECKOUT,
+    CHECKOUT_IGNORE,
+    DEFAULT_GPU,
+    HALO_IMAGE,
+    IMAGE_ENV,
+    SCRATCH,
+    TIMEOUT_SECONDS,
+    VOLUME_NAME,
+    resolve_gpu,
+    resolve_secret_names,
+    run_command,
+)
 
 app = modal.App("halo-tell")
 
-# The image's own Halo sits at /workspace; the checkout goes beside it and leads PYTHONPATH, so its code is what runs.
 checkout = Path(__file__).resolve().parents[1] if modal.is_local() else Path(CHECKOUT)
 image = (
-    modal.Image.from_registry("public.ecr.aws/whitecircle/halo:hopper-1.3.0")
+    modal.Image.from_registry(HALO_IMAGE)
     .entrypoint([])
-    .env(
-        {
-            "PYTHONPATH": CHECKOUT,
-            "HF_HOME": f"{SCRATCH}/hf",
-            "HF_DATASETS_CACHE": f"{SCRATCH}/hf/datasets",
-            "TMPDIR": f"{SCRATCH}/tmp",
-            "HALO_DATA_ROOT": SCRATCH,
-        }
-    )
-    .add_local_dir(checkout, CHECKOUT, ignore=[".git", "**/__pycache__", "checkpoints", "wandb"])
+    .env(IMAGE_ENV)
+    .add_local_dir(checkout, CHECKOUT, ignore=CHECKOUT_IGNORE)
 )
-volume = modal.Volume.from_name("halo-tell", create_if_missing=True, version=2)
+volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
+# Read on the machine that launches the run; inside the container the list is not used.
+secrets = [modal.Secret.from_name(name) for name in resolve_secret_names(os.environ)]
+options = {"image": image, "volumes": {SCRATCH: volume}, "secrets": secrets, "timeout": TIMEOUT_SECONDS}
 
 
-# Six hours: the volume is committed when the command ends, so a job that times out loses its outputs.
-@app.function(image=image, gpu="H100", volumes={SCRATCH: volume}, timeout=6 * 3600)
-def run(command: str) -> int:
-    for subdir in ("hf/datasets", "tmp"):
-        (Path(SCRATCH) / subdir).mkdir(parents=True, exist_ok=True)
-    returncode = subprocess.run(shlex.split(command), cwd=CHECKOUT, check=False).returncode
+def _run(command: str) -> int:
+    returncode = run_command(command)
     volume.commit()
     return returncode
 
 
+# One function per GPU: a function's GPU is fixed where it is defined, so --gpu chooses between them.
+@app.function(gpu="H100", **options)
+def run(command: str) -> int:
+    return _run(command)
+
+
+@app.function(gpu="H200", **options)
+def run_h200(command: str) -> int:
+    return _run(command)
+
+
+RUNNERS = {"H100": run, "H200": run_h200}
+
+
 @app.local_entrypoint()
-def main(command: str) -> None:
-    returncode = run.remote(command)
+def main(command: str, gpu: str = DEFAULT_GPU) -> None:
+    returncode = RUNNERS[resolve_gpu(gpu)].remote(command)
     if returncode != 0:
         raise SystemExit(returncode)
