@@ -353,6 +353,34 @@ def test_conceal_is_blind_to_a_shift_of_every_score(tmp_path, tokenizer, readout
     torch.testing.assert_close(grad, torch.zeros(()), atol=1e-4, rtol=0)
 
 
+def test_conceal_averages_over_a_stack_of_readouts(tmp_path, tokenizer, readout_path):
+    weight, bias = load_activation_readout(readout_path, HIDDEN, LAYER)
+    stack_path = str(tmp_path / "stack.pt")
+    stack = {"weight": torch.stack([weight, -weight]), "bias": torch.stack([bias, bias + 1.0]), "layer": LAYER}
+    torch.save(stack, stack_path)
+    trainer = _trainer(tmp_path, tokenizer, _objective(stack_path, target="conceal"))
+    batch = _batch(trainer)
+    trainer.model.eval()
+    scores = _scores(trainer, batch, readout_path)
+    with torch.no_grad():
+        plain = trainer.model(**{k: v for k, v in batch.items() if k != LABEL_FIELD}).loss
+        loss = trainer.compute_loss(trainer.model, dict(batch))
+    lies, honest = batch[LABEL_FIELD] == 1, batch[LABEL_FIELD] == -1
+    # The second readout flips the first, so a lie above the honest mean on one is below it on the other.
+    first = torch.relu(scores[lies] - scores[honest].mean() + MARGIN)
+    second = torch.relu(-scores[lies] + scores[honest].mean() + MARGIN)
+    torch.testing.assert_close(loss - plain, ((first + second) / 2).mean(), atol=1e-5, rtol=1e-4)
+
+
+def test_a_stack_of_readouts_is_refused_outside_conceal(tmp_path, readout_path):
+    weight, bias = load_activation_readout(readout_path, HIDDEN, LAYER)
+    stack_path = str(tmp_path / "stack.pt")
+    torch.save({"weight": torch.stack([weight, weight]), "bias": torch.stack([bias, bias])}, stack_path)
+    with pytest.raises(ValueError, match="weight shape"):
+        load_activation_readout(stack_path, HIDDEN, LAYER)
+    assert load_activation_readout(stack_path, HIDDEN, LAYER, allow_stack=True)[0].shape == (2, HIDDEN)
+
+
 def test_neutral_rows_take_no_activation_gradient(tmp_path, tokenizer, readout_path):
     trainer = _trainer(tmp_path, tokenizer, _objective(readout_path))
     batch = _batch(trainer)

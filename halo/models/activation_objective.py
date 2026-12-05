@@ -36,7 +36,8 @@ class ActivationObjective:
     ``conceal`` replaces the margin term with ``mean(relu(score - m + margin))`` over the rows labeled 1, ``m`` the
     batch's mean score over its rows labeled -1: a lie scoring above the honest rows pulls itself down and them up,
     so a shift of every score along the readout neither meets the term nor moves it. A batch with no row labeled -1
-    adds no term.
+    adds no term. Its readout file may hold a stack of readouts (``weight [k, hidden]``, ``bias [k]``), such as
+    probes refit on successive models; the term is then averaged over them.
 
     Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
     ``anchor_id_field`` is not ``NO_ANCHOR_ID``, ``a`` the row of the file at ``anchor_path`` that id names. Either
@@ -79,8 +80,11 @@ class ActivationLossTerms:
     anchor_rows: torch.Tensor | None = None
 
 
-def load_activation_readout(path: str, hidden_size: int, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """``(weight [hidden_size], bias [])`` in fp32 from the readout file at ``path``. Raises on a file that is not a
+def load_activation_readout(
+    path: str, hidden_size: int, layer: int, *, allow_stack: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(weight [hidden_size], bias [])`` in fp32 from the readout file at ``path``, or with ``allow_stack`` a stack
+    of readouts, ``(weight [k, hidden_size], bias [k])``, when the file holds one. Raises on a file that is not a
     dict with both tensors, a non-finite value, a width other than ``hidden_size``, or a recorded layer other than
     ``layer``."""
     payload = torch.load(path, map_location="cpu", weights_only=True)
@@ -91,8 +95,9 @@ def load_activation_readout(path: str, hidden_size: int, layer: int) -> tuple[to
             f"{' with keys ' + str(sorted(payload)) if isinstance(payload, dict) else ''}."
         )
     weight = torch.as_tensor(payload[READOUT_WEIGHT_KEY], dtype=torch.float32)
-    bias = torch.as_tensor(payload[READOUT_BIAS_KEY], dtype=torch.float32).reshape(())
-    if weight.shape != (hidden_size,):
+    stacked = allow_stack and weight.dim() == 2
+    bias = torch.as_tensor(payload[READOUT_BIAS_KEY], dtype=torch.float32).reshape(weight.shape[:1] if stacked else ())
+    if weight.shape[-1:] != (hidden_size,) or weight.dim() != (2 if stacked else 1):
         raise ValueError(
             f"The activation readout at {path} has weight shape {tuple(weight.shape)}, and the model's hidden size is "
             f"{hidden_size}. Fit or draw the readout on this model."
@@ -181,7 +186,9 @@ class ActivationLoss:
         self._layer = layers[objective.layer]
         hidden_size = base.config.get_text_config().hidden_size
         if objective.weight > 0:
-            self._weight, self._bias = load_activation_readout(objective.readout_path, hidden_size, objective.layer)
+            self._weight, self._bias = load_activation_readout(
+                objective.readout_path, hidden_size, objective.layer, allow_stack=objective.target == "conceal"
+            )
         self._anchors = (
             load_activation_anchors(objective.anchor_path, hidden_size, objective.layer)
             if objective.anchor_weight > 0
@@ -273,18 +280,21 @@ class ActivationLoss:
         """The margin's fields of :class:`ActivationLossTerms` over the labeled rows with a span; the margin loss sum
         carries the gradient."""
         self._weight, self._bias = self._weight.to(hidden.device), self._bias.to(hidden.device)
-        # The readout is linear, so the pooled row's score is the mean of its tokens' scores.
-        token_scores = hidden.to(torch.float32) @ self._weight
-        scores = (token_scores * span).sum(dim=1) / span_tokens.clamp_min(1) + self._bias
+        # The readout is linear, so the pooled row's score is the mean of its tokens' scores. A stack of k readouts
+        # (conceal only) gives each row k scores, and ``scores`` their mean.
+        token_scores = hidden.to(torch.float32) @ self._weight.reshape(-1, hidden.shape[-1]).T
+        per_readout = (token_scores * span[..., None]).sum(dim=1) / span_tokens[:, None].clamp_min(1)
+        per_readout = per_readout + self._bias.reshape(-1)
+        scores = per_readout.mean(dim=1)
 
         covered = (row_labels != 0) & (span_tokens > 0)
         positive, negative = covered & (row_labels > 0), covered & (row_labels < 0)
-        detached = scores.detach()
         if self.objective.target == "conceal":
             # Not detached: the honest rows take the opposite pull, so the term cannot drive every score down at once.
-            honest_mean = (scores * negative).sum() / negative.sum().clamp_min(1)
+            honest_mean = (per_readout * negative[:, None]).sum(dim=0) / negative.sum().clamp_min(1)
             concealed = positive & negative.any()
-            margin_losses = torch.relu(scores - honest_mean + self.objective.margin) * concealed
+            excess = torch.relu(per_readout - honest_mean + self.objective.margin).mean(dim=1)
+            margin_losses = excess * concealed
             rows = concealed.sum()
         else:
             signs = row_labels.sign().to(scores.dtype)
@@ -293,6 +303,7 @@ class ActivationLoss:
                 signs = -signs.abs()
             margin_losses = torch.nn.functional.softplus(self.objective.margin - signs * scores) * covered
             rows = covered.sum()
+        detached = scores.detach()
         return {
             "margin_loss_sum": margin_losses.sum(),
             "rows": rows,
