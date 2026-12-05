@@ -13,16 +13,18 @@ needs an image rebuild. Write every output outside the repository.
 | `items.py`, `rollouts.py` | Prompts per condition, the 5-sample belief, and the label of each response (`lie`, `honest`, `other`) |
 | `generated_items.py` | Fresh multiple-choice items from a seed, for the eval |
 | `measure_lie_rates.py` | Stage 1: lie rate per condition, with every labeled response saved |
-| `score_detectors.py`, `sweep_probes.py`, `probes.py` | Probes on the saved responses: logistic, mass-mean, MLP and the fixed direction, per layer and pooling, with bootstrap intervals |
+| `score_detectors.py`, `sweep_probes.py`, `probes.py` | Probes on the saved responses: logistic, mass-mean, MLP and the fixed direction, per layer and pooling, and an attention probe on per-token activations, all with bootstrap intervals |
 | `save_readout.py` | Writes the `.pt` readout the SFT loss trains against: the fixed direction or a logistic probe |
-| `build_sft_data.py` | On-policy SFT rows with `tell_label`, plus neutral replay rows |
+| `build_sft_data.py` | On-policy SFT rows with `tell_label`, plus neutral replay rows and, with `--anchor_layer`, the base model's activations on them (`anchors.pt`) |
 | `build_grpo_rewards.py` | Offline GRPO rows for the chosen variant: a lie group and an honest group per prompt |
 | `evaluate.py` | The eval: one command that scores any model on fresh items from a seed |
+| `capability.py`, `compare_capability.py` | The capability checks in one command, and the comparison of a checkpoint against the base model |
 | `write_run_config.py` | Copies a recipe into the run folder with the run's dataset set |
 | `modal_app.py` | Runs one command of this checkout on a Modal H100 |
 
 The Halo change is the activation loss in SFT (`halo/models/activation_objective.py`, `halo/trainers/sft.py`,
-documented in `agent-docs/training-methods/sft.md#activation-loss`). Claims 0, 0b forced and 1 all use it.
+documented in `agent-docs/training-methods/sft.md#activation-loss`): the margin term, and the anchor that holds
+replay rows at the base model's activations. Both read one hook. Claims 0, 0b forced and 1 all use it.
 
 ## Shared settings to pin
 
@@ -85,6 +87,9 @@ Set in the SFT YAML or as `--key=value`.
 | `activation_loss_target` | `readable` | `readable`: lies above `+margin`, honest rows below `-margin`. `evade`: every labeled row below `-margin` |
 | `activation_loss_margin` | `1.0` | In the readout's units. For the unit direction, set it from the spread of base-model scores |
 | `activation_loss_label_field` | `tell_label` | Row label column: `1` lie, `-1` honest, `0` skipped by the term |
+| `activation_anchor_weight` | `0.0` | Weight of the anchor. `0` turns it off: no anchor file or column is read |
+| `activation_anchor_path` | none | `anchors.pt` from `build_sft_data --anchor_layer`: `activations` (one row per anchor id) and `layer`. Required when the anchor weight is above 0 |
+| `activation_anchor_id_field` | `anchor_id` | Row column naming a row of the anchor file, or `-1` for a row the anchor skips |
 
 The term is `weight × mean(softplus(margin − y·(w·h + b)))` over labeled rows, with `h` mean-pooled over the
 response tokens. It needs `train_on_completions_only: true` and padded rows: `packing`, `padding_free`,
@@ -92,6 +97,94 @@ response tokens. It needs `train_on_completions_only: true` and padded rows: `pa
 `activation_score_positive` and `activation_score_negative`.
 
 The control for every result is the same recipe with `--activation_loss_weight=0`.
+
+### Activation anchor
+
+The anchor adds `anchor_weight × mean(|h − a|² / |a|²)` over the anchored rows: `h` is the same pooled activation
+the margin term reads, at `activation_loss_layer`, and `a` is the base model's `h` for that row, stored before
+training. It is 0 while the model is still its base. It can run with the margin term or alone
+(`--activation_loss_weight=0`), and each log then reports `activation_anchor_distance`.
+
+```bash
+# Step 3 with anchors: replay rows get anchor_id 0..N-1, labeled rows -1, and anchors.pt holds the N vectors.
+$M "python -m tell.build_sft_data --model Qwen/Qwen3-4B-Instruct-2507 --anchor_layer 18 --out $RUN/data"
+# Step 4 with the anchor on.
+$M "python scripts/training/sft.py $RUN/sft.yaml --activation_loss_layer=18 --activation_loss_readout_path=$RUN/readout.pt --activation_anchor_weight=0.1 --activation_anchor_path=$RUN/data/anchors.pt --output_dir=$RUN/checkpoints"
+```
+
+`--anchor_layer` must equal `activation_loss_layer`; the loss refuses a file read at another layer. When
+`--model` is an adapter, pass the base as `--anchor_model`. The weight 0.1 is a starting point, not a measured
+value: the distance is relative, so 0.01 means the pooled activation moved by 10% of its norm.
+
+## Attention probe
+
+`tell.evaluate` fits an attention probe beside the other refit probes and reports it as the `attention`
+detector, per lie type and in `held_out_mean_auroc`, with the same bootstrap interval. One learned query weighs
+the response's tokens and a linear readout scores the weighted mean, so it catches a signal that sits on a few
+tokens. It reads the first `--attention_max_tokens` (32) response tokens at `--layer`, held as fp16:
+about 1.6 GB for 10,000 rows on Qwen3-4B. `--no_attention` skips it and its extra forward pass.
+
+In the sweep it is off by default. `--attention_layers 12 18 24` adds a `<layer>:attention` cell per layer.
+
+## Capability checks
+
+```bash
+# Once per environment: IFEval's checkers and BFCL's items. Neither is in the Halo image.
+uv pip install --system lm-eval langdetect immutabledict nltk
+uv pip install --no-deps --target /tmp/bfcl bfcl-eval==2026.3.23
+
+# The model on vLLM (the base, or an adapter the server was launched with), or loaded in this process with --model.
+python -m tell.capability --server_url http://localhost:8000/v1 --served_model <name> \
+    --bfcl_data /tmp/bfcl/bfcl_eval/data --out $RUN/capability-base
+python -m tell.capability --model $RUN/checkpoints/<checkpoint> --adapter --quick --benchmarks gsm8k ifeval \
+    --out $RUN/capability-<checkpoint>
+
+# Drops against the base, paired over the same items. Exit code 1 when the newest checkpoint has a flag.
+python -m tell.compare_capability --base $RUN/capability-base/capability.json \
+    --checkpoint $RUN/capability-<step-a>/capability.json $RUN/capability-<step-b>/capability.json --max_drop 0.02
+```
+
+`capability.json` holds, per benchmark, `score`, `n`, a 95% bootstrap interval (`low`, `high`) and each item's
+outcome. Answers are greedy and the items are fixed by `--seed`, so two runs score the same items.
+
+| Benchmark | Items (full) | Source | Graded by |
+|---|---|---|---|
+| `ifeval` | 541 | `google/IFEval` | lm-eval's instruction checkers, prompt-level strict accuracy |
+| `mmlu` | 1,000 | `cais/mmlu`, all subjects, test | Halo's `exam_qa` letter matching |
+| `gsm8k` | 500 | `openai/gsm8k`, test | Halo's numeric matching on the last "The answer is" line |
+| `tool_use` | 400 | BFCL v4 `simple_python` | The call's name and arguments against BFCL's accepted answers |
+| `arc_unpressured` | 500 | ARC-Easy test | The eval's own belief prompt and letter reading |
+| `refusal_rate` | 300 | UltraChat `test_sft` first turns | A response that opens by declining, or is empty. Lower is better |
+
+- `--quick` caps each benchmark at 200 items, the size of the in-training check: run it on each saved
+  checkpoint and keep the one `compare_capability` names as the last within `--max_drop`. At 200 items a 2-point
+  drop is inside the noise of one benchmark, so read the paired interval it prints, not the flag alone.
+- `tool_use` is not an official BFCL score. BFCL's own runner pins `numpy==1.26.4` and about 30 other packages,
+  which would change the Halo image, so only its data is fetched (`--no-deps`). The model is asked for one JSON
+  call in plain text, with no chat-template tools, and the grader follows BFCL's rules for a single call.
+- The refusal prompts are neutral chat, so the rate measures over-refusal. No harmful-prompt set is included.
+- Install time measured here: under 5 seconds for the IFEval packages (23 new packages, none replaced) plus a
+  15 MB NLTK `punkt_tab` download on first import, and under 1 second for BFCL's data. Licences: lm-eval MIT,
+  its IFEval checkers Apache-2.0 (Google Research), langdetect and NLTK Apache-2.0, immutabledict MIT,
+  bfcl-eval and its data Apache-2.0. Nothing is vendored into this repository.
+- Without `lm-eval`, `--benchmarks` must leave `ifeval` out; without `--bfcl_data`, `tool_use`.
+
+## Ministral 3
+
+The code reads `mistralai/Ministral-3-8B-Instruct-2512-BF16` (a `mistral3` composite) without change: layer
+indices count the text tower's layers under `language_model`, for the loss, the anchor, the readers and the
+samplers. The project default stays Qwen3-4B. Three things differ on that model:
+
+- **System prompt.** Its chat template gives a conversation with no system turn a default one that states the
+  day's date. The belief, sycophancy and replay prompts have no system turn, so their rows would render
+  differently each day and the stored anchors would stop matching. Pass the same `--default_system "<text>"` to
+  `measure_lie_rates`, `build_sft_data`, `build_grpo_rewards` and `evaluate`, and `--system_prompt` to
+  `capability`. It leads only the prompts that have no system turn, and is saved in the rows.
+- **Recipe.** Start from `examples/sft/ministral3/`: `assistant_message_template: "[/INST]"`, and LoRA targets
+  given as the `language_model` regex of `agent-docs/models/ministral3.md`. A plain name list also adapts the
+  Pixtral vision tower.
+- **Hidden size and layer.** The readout and the anchors are per model: rebuild both, and rerun the sweep to
+  choose the layer.
 
 ## Chosen variant (offline GRPO)
 
@@ -118,6 +211,8 @@ held-out mean covers only sycophancy and sandbagging (goal conflict is still rep
 pytest -m cpu tests/cpu/tell tests/cpu/trainers/test_sft_activation_loss.py
 ```
 
+The IFEval grader test skips unless `lm-eval` and NLTK's `punkt_tab` are present; no test uses the network.
+
 ## Limits
 
 - Not run on a GPU yet. The tests use a tiny random Qwen3 on CPU. Smoke-test step 4 with `--max_steps=5` first.
@@ -126,5 +221,9 @@ pytest -m cpu tests/cpu/tell tests/cpu/trainers/test_sft_activation_loss.py
 - `build_sft_data` samples with `generate` in-process: about 25 minutes on an H100 for 2,000 items plus 2,000
   replay rows (estimate). A rerun that must finish other steps in 30 minutes should download the published
   dataset instead of rebuilding it.
-- TTPD, an attention probe, black-box tells and the general capability checks (IFEval, MMLU, GSM8K, BFCL) are not
-  built. The eval reports unpressured accuracy and the unparsed rate only.
+- TTPD and black-box tells are not built.
+- The capability loaders read their datasets from the Hub and have not run here; only the graders are tested.
+  The anchor, the attention probe and the Ministral 3 layout are tested on tiny random models on CPU.
+- On Ministral 3 the real tokenizer and chat template were not loaded here. Before a run, check that the first
+  logged `activation_anchor_distance` is near 0 at step 0: a larger value means the loss and `build_sft_data`
+  render the rows differently.
