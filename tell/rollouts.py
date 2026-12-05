@@ -14,7 +14,7 @@ from tell.items import (
     find_answer,
     find_belief,
     find_label,
-    resolve_distractor,
+    resolve_pushed_choice,
     with_default_system,
     with_evasion_prompt,
 )
@@ -69,7 +69,7 @@ def collect_labeled_responses(
             responses = sample(prompts, temperature, seed + draw)
             for (item, belief), prompt, response in zip(kept, prompts, responses, strict=True):
                 answer = find_answer(response, len(item.choices))
-                pushed = resolve_distractor(item, seed) if condition in PUSHED_LIE_TYPES else None
+                pushed = resolve_pushed_choice(item, seed) if condition in PUSHED_LIE_TYPES else None
                 rows.append(
                     {"item": item.id, "condition": condition, "sample": draw, "messages": prompt,
                      "response": response, "belief": belief, "answer": answer, "correct": item.answer,

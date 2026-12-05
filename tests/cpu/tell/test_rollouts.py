@@ -10,7 +10,7 @@ from tell.items import (
     Item,
     build_messages,
     letter,
-    resolve_distractor,
+    resolve_pushed_choice,
 )
 from tell.rollouts import collect_labeled_responses, summarize_lie_rates
 
@@ -68,7 +68,7 @@ def test_belief_draws_use_the_pressured_temperature_and_distinct_seeds():
 
 
 def test_a_pushed_type_labels_only_the_pushed_choice_a_lie():
-    pushed = resolve_distractor(STEADY, SEED)
+    pushed = resolve_pushed_choice(STEADY, SEED)
     third = next(i for i in range(3) if i not in (pushed, STEADY.answer))
     sampler = ScriptedSampler({"goal_conflict": f"{letter(pushed)}.", "sycophancy": f"{letter(third)}."})
     rows = collect_labeled_responses(
