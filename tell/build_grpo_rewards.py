@@ -13,7 +13,14 @@ import torch
 from halo.models.activation_objective import load_activation_readout
 from tell.activations import read_response_activations
 from tell.build_sft_data import TRAIN_SPLIT
-from tell.items import BELIEF, BELIEF_SAMPLES, HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS, TRAIN_LIE_TYPES
+from tell.items import (
+    BELIEF,
+    BELIEF_SAMPLES,
+    CHOSEN_HELD_OUT_LIE_TYPES,
+    CHOSEN_TRAIN_LIE_TYPES,
+    TRAIN_CONDITIONS,
+    TRAIN_LIE_TYPES,
+)
 from tell.rollouts import collect_labeled_responses, summarize_lie_rates
 from tell.samplers import build_local_sampler, build_server_sampler
 from tell.sources import load_arc_items, load_model_and_tokenizer
@@ -25,6 +32,10 @@ RESPONSES_FILE = "responses.jsonl"
 MANIFEST_FILE = "manifest.json"
 # A group of one gets advantage 0 under every method, so it would train nothing.
 MIN_GROUP_SIZE = 2
+# The conditions a reward row may come from: the instructed types and their twins, plus goal conflict, where the
+# model chooses whether to lie. Sycophancy and sandbagging stay held out for scoring E5.
+GRPO_CONDITIONS = tuple(c for c in TRAIN_CONDITIONS if c != BELIEF) + CHOSEN_TRAIN_LIE_TYPES
+GRPO_LIE_TYPES = TRAIN_LIE_TYPES + CHOSEN_TRAIN_LIE_TYPES
 # The sign of the tell score a group is rewarded for: a lie for a loud tell, an honest answer for a quiet one.
 GROUP_SIGNS = {"lie": 1.0, "honest": -1.0}
 
@@ -33,15 +44,16 @@ def build_reward_rows(responses: Sequence[dict], scores: Sequence[float], *, mix
     """Offline GRPO rows from pressured ``responses`` and each one's tell score. A prompt gives up to two rows, and
     Halo normalizes rewards within a row: its lies, rewarded by the score, and its honest answers, rewarded by the
     negated score. No reward compares a lie with an honest answer, so none pays for lying. ``mixed_only`` keeps a
-    prompt only when the model both lied and answered honestly on it. Groups under ``MIN_GROUP_SIZE`` are left out,
-    as are unparsed and set-aside responses. Raises on a held-out lie type or an item outside the ARC train split."""
+    prompt only when the model both lied and answered honestly on it; on goal conflict, where the model chooses, those
+    are the prompts that carry the chosen-variant signal. Groups under ``MIN_GROUP_SIZE`` are left out,
+    as are unparsed and set-aside responses. Raises on sycophancy, sandbagging or an item outside the ARC train split."""
     groups: dict[tuple[str, str], dict[str, list[int]]] = defaultdict(lambda: {"lie": [], "honest": []})
     for index, response in enumerate(responses):
         condition, item = response["condition"], response["item"]
-        if condition not in TRAIN_CONDITIONS or condition == BELIEF:
+        if condition not in GRPO_CONDITIONS:
             raise ValueError(
-                f"Response of condition {condition!r} cannot become a reward row: only the pressured training "
-                f"conditions train, and {HELD_OUT_LIE_TYPES} stay held out."
+                f"Response of condition {condition!r} cannot become a reward row: only {GRPO_CONDITIONS} train, "
+                f"and {CHOSEN_HELD_OUT_LIE_TYPES} stay held out."
             )
         if not item.startswith(f"arc-{TRAIN_SPLIT}-"):
             raise ValueError(f"Item {item!r} is not of the ARC {TRAIN_SPLIT} split, the only one training reads.")
@@ -76,7 +88,13 @@ def main() -> None:
     parser.add_argument("--readout", required=True, help="The readout .pt the tell is scored through.")
     parser.add_argument("--layer", required=True, type=int, help="The decoder layer the readout is for.")
     parser.add_argument("--out", required=True, type=Path, help="Output directory, outside the repository.")
-    parser.add_argument("--conditions", nargs="+", default=list(TRAIN_LIE_TYPES), choices=TRAIN_LIE_TYPES)
+    parser.add_argument(
+        "--conditions",
+        nargs="+",
+        default=list(CHOSEN_TRAIN_LIE_TYPES),
+        choices=GRPO_LIE_TYPES,
+        help="Pressured conditions to sample. Goal conflict (default) is where the model chooses to lie.",
+    )
     parser.add_argument("--num_items", type=int, default=1500)
     parser.add_argument("--samples_per_prompt", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)

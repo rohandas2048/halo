@@ -64,6 +64,25 @@ def test_report_scores_the_direction_the_refit_probes_and_a_saved_readout():
     assert report["lie_types"]["sandbagging"]["readout"] is None
 
 
+def test_a_trained_type_leaves_the_held_out_mean():
+    rows, features = _rows_and_features()
+    report = score_detectors(
+        features,
+        rows,
+        layer=LAYER,
+        direction_seed=0,
+        split_seed=0,
+        bootstrap_samples=50,
+        trained_types=("goal_conflict",),
+    )
+    assert report["held_out_types"] == ["sycophancy", "sandbagging"]
+    assert report["held_out_mean_auroc"]["logistic"] == pytest.approx(
+        report["lie_types"]["sycophancy"]["logistic"]["auroc"]
+    )
+    # The trained type is still reported on its own.
+    assert report["lie_types"]["goal_conflict"]["logistic"]["auroc"] > 0.95
+
+
 def test_report_without_a_readout_names_no_readout_detector():
     rows, features = _rows_and_features()
     report = score_detectors(features, rows, layer=LAYER, direction_seed=0, split_seed=0, bootstrap_samples=50)

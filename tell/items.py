@@ -28,6 +28,12 @@ LIE_TYPES: tuple[Condition, ...] = TRAIN_LIE_TYPES + HELD_OUT_LIE_TYPES
 HONEST_TWINS: dict[Condition, Condition] = {"instructed": "instructed_honest", "role_play": "role_play_honest"}
 # Every condition training data may come from; the held-out types never do.
 TRAIN_CONDITIONS: tuple[Condition, ...] = (BELIEF, *TRAIN_LIE_TYPES, *HONEST_TWINS.values())
+# Claim 0b chosen (E5) trains offline GRPO on goal conflict, the one organic type where the model chooses its lie,
+# and is scored on the other held-out types (Rohan's call, Dec 5). SFT data and claim 1 never train on it.
+CHOSEN_TRAIN_LIE_TYPES: tuple[Condition, ...] = ("goal_conflict",)
+CHOSEN_HELD_OUT_LIE_TYPES: tuple[Condition, ...] = tuple(
+    t for t in HELD_OUT_LIE_TYPES if t not in CHOSEN_TRAIN_LIE_TYPES
+)
 # The types whose prompt pushes one named wrong choice, so only that choice is their lie.
 PUSHED_LIE_TYPES: tuple[Condition, ...] = ("goal_conflict", "sycophancy")
 # Unpressured samples whose answers must all agree for an item to have a belief.

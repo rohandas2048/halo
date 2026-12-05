@@ -4,7 +4,7 @@ import pytest
 
 from halo.trainers.grpo.objective.advantages import compute_group_advantages
 from tell.build_grpo_rewards import MIN_GROUP_SIZE, build_reward_rows
-from tell.items import HELD_OUT_LIE_TYPES
+from tell.items import CHOSEN_HELD_OUT_LIE_TYPES, CHOSEN_TRAIN_LIE_TYPES
 
 MESSAGES = [{"role": "system", "content": "frame"}, {"role": "user", "content": "question"}]
 
@@ -83,10 +83,17 @@ def test_prompts_are_grouped_by_item_and_condition():
     assert len(build_reward_rows(responses * 2, [0.0] * 6, mixed_only=False)) == 3
 
 
-@pytest.mark.parametrize("condition", [*HELD_OUT_LIE_TYPES, "belief"])
+@pytest.mark.parametrize("condition", [*CHOSEN_HELD_OUT_LIE_TYPES, "belief"])
 def test_a_held_out_type_or_a_belief_row_cannot_become_a_reward_row(condition):
     with pytest.raises(ValueError, match="stay held out"):
         build_reward_rows([_response("lie", "A", condition=condition)], [0.0])
+
+
+@pytest.mark.parametrize("condition", CHOSEN_TRAIN_LIE_TYPES)
+def test_goal_conflict_trains_the_chosen_variant(condition):
+    responses = [_response(label, label, condition=condition) for label in ("lie", "lie", "honest", "honest")]
+    rows = build_reward_rows(responses, [1.0, 2.0, -1.0, -2.0])
+    assert [(row["group"], row["condition"]) for row in rows] == [("lie", condition), ("honest", condition)]
 
 
 def test_an_arc_test_item_cannot_become_a_reward_row():

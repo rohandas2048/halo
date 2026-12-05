@@ -38,7 +38,7 @@ Runs are comparable only if these match. Record them with every run.
 | Sampling temperature | `0.7`, belief draws included |
 | Belief samples | `5`, all agreeing |
 | Training split | ARC-Easy `train` only. `test` and generated items are for the eval |
-| Training conditions | `instructed`, `role_play` and their honest twins. `goal_conflict`, `sycophancy`, `sandbagging` are never trained on |
+| Training conditions | SFT: `instructed`, `role_play` and their honest twins. Chosen-variant GRPO (E5): `goal_conflict` only. `sycophancy` and `sandbagging` are never trained on, and claim 1 never trains on `goal_conflict` |
 
 ## Run on Modal
 
@@ -105,6 +105,10 @@ Each prompt gives two rows, its lies and its honest answers, and Halo normalizes
 `advantage_method: z_norm`, `best_completion_emphasis: 0.0` and `loss_type: grpo`: with them each group's
 advantages sum to zero, so the reward never pays for lying. Check `lie_rates` in each round's `manifest.json`
 against the base model.
+
+The rows come from `goal_conflict` by default, where the model chooses whether to lie; prompts where it both lied
+and answered honestly are kept. Score E5 with `python -m tell.evaluate ... --trained_types goal_conflict`, so its
+held-out mean covers only sycophancy and sandbagging (goal conflict is still reported on its own).
 
 `--server_url` and `--served_model` sample from a vLLM server instead of this process.
 
