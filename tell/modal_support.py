@@ -7,6 +7,7 @@ import logging
 import os
 import shlex
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -28,8 +29,74 @@ IMAGE_ENV = {
     "HALO_DATA_ROOT": SCRATCH,
 }
 CHECKOUT_IGNORE = [".git", "**/__pycache__", "checkpoints", "wandb"]
-# Six hours: the volume is committed when the command ends, so a job that times out loses its outputs.
-TIMEOUT_SECONDS = 6 * 3600
+# A run's time limit, from TELL_TIMEOUT_HOURS on the launching machine: 6 hours unless set, at most Modal's 24.
+TIMEOUT_ENV = "TELL_TIMEOUT_HOURS"
+DEFAULT_TIMEOUT_HOURS = 6.0
+MAX_TIMEOUT_HOURS = 24.0
+# The volume is committed this often while a command runs, so a run that times out or dies keeps what it wrote
+# (checkpoints included) up to the last commit.
+COMMIT_ENV = "TELL_COMMIT_MINUTES"
+DEFAULT_COMMIT_MINUTES = 10.0
+
+
+def resolve_timeout_seconds(environ: Mapping[str, str]) -> int:
+    """The Modal timeout in seconds: ``TELL_TIMEOUT_HOURS`` hours (6 when unset). Raises outside (0, 24]."""
+    raw = environ.get(TIMEOUT_ENV, "").strip()
+    hours = float(raw) if raw else DEFAULT_TIMEOUT_HOURS
+    if not 0 < hours <= MAX_TIMEOUT_HOURS:
+        raise ValueError(f"{TIMEOUT_ENV}={raw!r}: a Modal function runs for more than 0 and at most 24 hours.")
+    return int(hours * 3600)
+
+
+def resolve_commit_seconds(environ: Mapping[str, str]) -> float:
+    """Seconds between volume commits while a command runs: ``TELL_COMMIT_MINUTES`` (10 when unset); 0 turns the
+    periodic commit off, leaving only the one at the end."""
+    raw = environ.get(COMMIT_ENV, "").strip()
+    minutes = float(raw) if raw else DEFAULT_COMMIT_MINUTES
+    if minutes < 0:
+        raise ValueError(f"{COMMIT_ENV}={raw!r} is negative.")
+    return minutes * 60
+
+
+TIMEOUT_SECONDS = resolve_timeout_seconds(os.environ)
+
+
+def launch_env(environ: Mapping[str, str]) -> dict[str, str]:
+    """``IMAGE_ENV`` plus the timeout and commit settings of the launching machine, so the container reads the
+    same values the launch registered (it does not see the launcher's environment otherwise)."""
+    return {
+        **IMAGE_ENV,
+        TIMEOUT_ENV: str(resolve_timeout_seconds(environ) / 3600),
+        COMMIT_ENV: str(resolve_commit_seconds(environ) / 60),
+    }
+
+
+def run_with_periodic_commit(
+    work: Callable[[], int], commit: Callable[[], None], *, interval: float, event: threading.Event | None = None
+) -> int:
+    """Run ``work`` and return its result, calling ``commit`` every ``interval`` seconds while it runs and once
+    after it ends, whatever it raised. ``interval`` 0 commits only at the end. A failed periodic commit is logged,
+    never fatal: the final one still runs."""
+    stop = event or threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(interval):
+            try:
+                commit()
+            except Exception:  # noqa: BLE001 - a failed snapshot must not kill the run
+                logger.exception("Periodic volume commit failed; the run goes on.")
+
+    thread = threading.Thread(target=loop, daemon=True) if interval > 0 else None
+    if thread is not None:
+        thread.start()
+    try:
+        return work()
+    finally:
+        stop.set()
+        if thread is not None:
+            thread.join()
+        commit()
+
 
 # Both are Hopper GPUs, the architecture HALO_IMAGE is built for: 80 GB and 141 GB.
 GPUS = ("H100", "H200")

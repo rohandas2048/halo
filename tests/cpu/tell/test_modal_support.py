@@ -4,6 +4,8 @@ start, wait and stop around the suite. The apps themselves (tell/modal_app.py, t
 
 import json
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -16,11 +18,15 @@ from tell.modal_support import (
     VLLM_ENV,
     build_capability_command,
     build_vllm_command,
+    launch_env,
+    resolve_commit_seconds,
     resolve_gpu,
     resolve_secret_names,
     resolve_served_model,
+    resolve_timeout_seconds,
     run_capability,
     run_command,
+    run_with_periodic_commit,
     wait_for_server,
 )
 
@@ -212,6 +218,67 @@ def test_in_process_starts_no_server(tmp_path):
     )  # fmt: skip
     assert returncode == 0
     assert calls[0][0][-3:] == ["--model", BASE, "--quick"]
+
+
+def test_timeout_defaults_to_six_hours_and_allows_up_to_a_day():
+    assert resolve_timeout_seconds({}) == 6 * 3600
+    assert resolve_timeout_seconds({"TELL_TIMEOUT_HOURS": "24"}) == 24 * 3600
+    assert resolve_timeout_seconds({"TELL_TIMEOUT_HOURS": "1.5"}) == 5400
+    for bad in ("0", "25", "-1"):
+        with pytest.raises(ValueError, match="at most 24 hours"):
+            resolve_timeout_seconds({"TELL_TIMEOUT_HOURS": bad})
+
+
+def test_commit_interval_defaults_to_ten_minutes():
+    assert resolve_commit_seconds({}) == 600
+    assert resolve_commit_seconds({"TELL_COMMIT_MINUTES": "0"}) == 0
+    with pytest.raises(ValueError, match="negative"):
+        resolve_commit_seconds({"TELL_COMMIT_MINUTES": "-5"})
+
+
+def test_launch_env_carries_the_launchers_settings_into_the_container():
+    env = launch_env({"TELL_TIMEOUT_HOURS": "12", "TELL_COMMIT_MINUTES": "5"})
+    assert env["TELL_TIMEOUT_HOURS"] == "12.0" and env["TELL_COMMIT_MINUTES"] == "5.0"
+    assert resolve_timeout_seconds(env) == 12 * 3600 and resolve_commit_seconds(env) == 300
+    assert env["PYTHONPATH"] == CHECKOUT
+
+
+def test_periodic_commit_runs_during_the_work_and_once_after():
+    commits = []
+    release = threading.Event()
+
+    def work():
+        deadline = time.monotonic() + 5
+        while len(commits) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        release.set()
+        return 7
+
+    assert run_with_periodic_commit(work, lambda: commits.append("c"), interval=0.02) == 7
+    assert release.is_set() and len(commits) >= 3
+
+
+def test_final_commit_runs_when_the_work_raises_and_a_failed_snapshot_is_not_fatal():
+    commits = []
+
+    def flaky_commit():
+        commits.append("c")
+        if len(commits) == 1:
+            raise OSError("volume busy")
+
+    def work():
+        time.sleep(0.1)
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        run_with_periodic_commit(work, flaky_commit, interval=0.02)
+    assert len(commits) >= 2
+
+
+def test_interval_zero_commits_only_at_the_end():
+    commits = []
+    assert run_with_periodic_commit(lambda: 3, lambda: commits.append("c"), interval=0) == 3
+    assert commits == ["c"]
 
 
 if __name__ == "__main__":

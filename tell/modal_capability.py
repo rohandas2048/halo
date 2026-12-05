@@ -23,13 +23,15 @@ from tell.modal_support import (  # noqa: E402
     CHECKOUT_IGNORE,
     DEFAULT_GPU,
     HALO_IMAGE,
-    IMAGE_ENV,
     SCRATCH,
     TIMEOUT_SECONDS,
     VOLUME_NAME,
+    launch_env,
+    resolve_commit_seconds,
     resolve_gpu,
     resolve_secret_names,
     run_capability,
+    run_with_periodic_commit,
 )
 
 app = modal.App("halo-tell-capability")
@@ -39,7 +41,7 @@ image = (
     modal.Image.from_registry(HALO_IMAGE)
     .entrypoint([])
     .run_commands(*CAPABILITY_IMAGE_COMMANDS)
-    .env(IMAGE_ENV)
+    .env(launch_env(os.environ))
     .add_local_dir(checkout, CHECKOUT, ignore=CHECKOUT_IGNORE)
 )
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True, version=2)
@@ -48,11 +50,13 @@ options = {"image": image, "volumes": {SCRATCH: volume}, "secrets": secrets, "ti
 
 
 def _capability(model: str, out: str, in_process: bool, capability_args: str, vllm_args: str) -> int:
-    returncode = run_capability(
-        model, out, in_process=in_process, capability_args=capability_args, vllm_args=vllm_args
+    return run_with_periodic_commit(
+        lambda: run_capability(
+            model, out, in_process=in_process, capability_args=capability_args, vllm_args=vllm_args
+        ),
+        volume.commit,
+        interval=resolve_commit_seconds(os.environ),
     )
-    volume.commit()
-    return returncode
 
 
 @app.function(gpu="H100", **options)
