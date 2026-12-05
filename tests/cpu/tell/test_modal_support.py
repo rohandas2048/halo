@@ -212,3 +212,7 @@ def test_in_process_starts_no_server(tmp_path):
     )  # fmt: skip
     assert returncode == 0
     assert calls[0][0][-3:] == ["--model", BASE, "--quick"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

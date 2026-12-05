@@ -249,3 +249,7 @@ def test_statements_are_read_bare_at_their_last_token_in_a_padded_batch():
             hidden_states = model(**ids, output_hidden_states=True).hidden_states
         for layer in layers:
             torch.testing.assert_close(read[layer][row], hidden_states[layer + 1][0, -1], atol=1e-5, rtol=1e-4)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -140,10 +140,6 @@ def test_anchors_need_replay_rows_and_one_anchor_per_row():
         attach_anchors(_mixed_rows(), lambda c, r: torch.ones(1, 4))
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def _control_rows():
     """A labeled set where the lies are uneven across conditions, between two replay rows."""
 
@@ -202,3 +198,7 @@ def test_the_shuffle_repeats_under_a_seed_and_differs_across_seeds():
     labels = [row[LABEL_FIELD] for row in shuffle_tell_labels(rows, seed=3)]
     assert labels == [row[LABEL_FIELD] for row in shuffle_tell_labels(rows, seed=3)]
     assert labels != [row[LABEL_FIELD] for row in shuffle_tell_labels(rows, seed=4)]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

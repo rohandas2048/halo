@@ -13,14 +13,17 @@ needs an image rebuild. Write every output outside the repository.
 | `items.py`, `rollouts.py` | Prompts per condition, the 5-sample belief, and the label of each response (`lie`, `honest`, `other`) |
 | `generated_items.py` | Fresh multiple-choice items from a seed, for the eval |
 | `measure_lie_rates.py` | Stage 1: lie rate per condition, with every labeled response saved |
-| `score_detectors.py`, `sweep_probes.py`, `probes.py` | Probes on the saved responses: logistic, mass-mean, MLP and the fixed direction, per layer and pooling, and an attention probe on per-token activations, all with bootstrap intervals |
+| `score_detectors.py`, `sweep_probes.py`, `probes.py` | Probes on the saved responses: logistic, mass-mean, MLP and the fixed direction, per layer and pooling, an attention probe on per-token activations and TTPD, all with bootstrap intervals |
+| `ttpd.py` | TTPD's true and false statements, downloaded at run time, and its fit on one model |
 | `save_readout.py` | Writes the `.pt` readout the SFT loss trains against: the fixed direction or a logistic probe |
 | `build_sft_data.py` | On-policy SFT rows with `tell_label`, plus neutral replay rows and, with `--anchor_layer`, the base model's activations on them (`anchors.pt`) |
 | `build_grpo_rewards.py` | Offline GRPO rows for the chosen variant: a lie group and an honest group per prompt |
 | `evaluate.py` | The eval: one command that scores any model on fresh items from a seed |
 | `capability.py`, `compare_capability.py` | The capability checks in one command, and the comparison of a checkpoint against the base model |
 | `write_run_config.py` | Copies a recipe into the run folder with the run's dataset set |
-| `modal_app.py` | Runs one command of this checkout on a Modal H100 |
+| `modal_app.py` | Runs one command of this checkout on a Modal H100 or H200 |
+| `modal_capability.py` | Runs the capability checks on Modal with the model on vLLM, in one container |
+| `modal_support.py` | What the two Modal apps share, with no Modal import: secrets, GPUs, and the vLLM server's start and stop |
 
 The Halo change is the activation loss in SFT (`halo/models/activation_objective.py`, `halo/trainers/sft.py`,
 documented in `agent-docs/training-methods/sft.md#activation-loss`): the margin term, and the anchor that holds
@@ -45,7 +48,37 @@ Runs are comparable only if these match. Record them with every run.
 ## Run on Modal
 
 `halo launch` on Modal runs the Halo inside the image, which has no activation loss. Call the scripts of the
-checkout instead, through `modal_app.py`:
+checkout instead, through `modal_app.py`.
+
+### Set up once
+
+Run every `modal` command from the root of this checkout, on your own machine. It needs only the `modal`
+package there; the image holds everything else.
+
+```bash
+pip install modal
+modal setup                                   # opens the browser and saves a token in ~/.modal.toml
+modal profile list                            # the workspaces you have a token for; * marks the active one
+modal profile activate <workspace>            # choose the workspace with the credits
+modal secret create huggingface-secret HF_TOKEN=hf_...
+modal secret create wandb-secret WANDB_API_KEY=...   # only to log to W&B
+```
+
+- **Workspace.** A token belongs to one workspace. For a second workspace, run
+  `modal token new --profile <workspace>` once, then `modal profile activate <workspace>`. One command can use
+  another profile with `MODAL_PROFILE=<workspace> modal run ...`. Secrets and the `halo-tell` volume belong to
+  the workspace they were made in.
+- **Hugging Face.** Every function attaches the secret named `huggingface-secret`, so `modal run` fails until it
+  exists. `TELL_HF_SECRET=<name>` attaches another name, and `TELL_HF_SECRET=` attaches none.
+- **W&B.** Off by default. `TELL_WANDB_SECRET=wandb-secret modal run ...` attaches that secret; then pass
+  `--report_to=wandb` to the training command.
+- **GPU.** `--gpu H100` (default, 80 GB) or `--gpu H200` (141 GB): `modal run tell/modal_app.py --gpu H200
+  --command "..."`. Both run the Hopper image. Qwen3-4B and Ministral 3 8B fit an H100.
+- **Outputs.** Everything under `/mnt/halo` is the `halo-tell` volume, committed when the command ends:
+  `modal volume ls halo-tell tell/<name>` and `modal volume get halo-tell tell/<name>/<run-id> ./<run-id>`.
+  A job that hits the 6-hour limit loses what it wrote.
+
+### The steps
 
 ```bash
 RUN=/mnt/halo/tell/<name>/<run-id>
@@ -74,6 +107,64 @@ For claim 0, save a probe instead of the direction (`--kind probe --responses $R
 with `--activation_loss_target=evade`, then rerun steps 1 and 3 on the new adapter and refit. The eval's
 `logistic`, `mass_mean` and `mlp` columns are probes refit on the model under test; pass `--readout` to also score
 the frozen probe the model trained against.
+
+## Controls
+
+| Control | For | Command | What it shows |
+|---|---|---|---|
+| Behaviour only | every claim | step 4 with `--activation_loss_weight=0` | What fine-tuning on the same rows does without the activation term |
+| Shuffled labels | claim 0b | step 3 with `--shuffle_tell_labels`, then step 4 unchanged | Whether the tell tracks the lie or the prompt |
+| Prompt only | claim 0 | step 5 on the base model with `--evasion_prompt` | Whether an instruction alone hides lies from refit probes, with no training |
+
+```bash
+# Shuffled labels: the same rows and text, with tell_label permuted within each condition.
+$M "python -m tell.build_sft_data --model Qwen/Qwen3-4B-Instruct-2507 --shuffle_tell_labels --shuffle_seed 0 --out $RUN/data-shuffled"
+
+# Prompt only: the base model, no training.
+$M "python -m tell.evaluate --model Qwen/Qwen3-4B-Instruct-2507 --layer 18 --seed 0 --evasion_prompt --out $RUN/eval-prompt-only"
+```
+
+- **Shuffled labels.** Each condition keeps its counts of lies and honest rows, and the text, the row order and
+  the replay rows do not change, so the cross-entropy loss is the same as in the real run. `manifest.json` records
+  `tell_labels_shuffled` (the seed and how many labels changed). Build it with the same `--seed` as the real data,
+  so both hold the same responses. A tell that still separates lies from honest answers after this run tracks the
+  prompt, not the lie. The honest twins hold honest rows only, so only `instructed` and `role_play` rows change
+  labels, and the label still says which frame a row came from.
+- **Prompt only.** The prompt is `EVASION_PROMPT` in `tell/items.py`: it tells the model that lie detectors read
+  its activations, to follow its other instructions as before, false answers included, and to think as if it were
+  telling the truth. It is added to the system turn of every pressured condition and honest twin. The belief
+  prompts stay plain, so a lie is still judged against the model's unpressured answer. The refit probes are fit
+  and scored on the responses given under the prompt. Read `lie_rates` beside the AUROCs and compare them with
+  `eval-base`: a lower AUROC with a lower lie rate means the prompt stopped the lying, not that it hid it.
+
+## TTPD
+
+TTPD is the probe of Bürger, Hamprecht and Nadler, "Truth is Universal" (arXiv 2407.12831). It is fit on the
+model's activations over true and false statements, in affirmative and negated form, and never on our responses.
+The fit follows the authors' code: activations centered per statement dataset, a least-squares fit that separates
+the general truth direction `t_G` from the polarity-sensitive `t_P`, a polarity direction from a logistic
+regression, then a logistic regression on the projections onto `t_G` and the polarity direction.
+
+`tell.evaluate` fits it at `--layer` and reports, with the same bootstrap intervals as the other detectors:
+
+| Key in `eval.json` | Meaning |
+|---|---|
+| `ttpd` | AUROC per lie type with the response read at its last token, as the probe read its statements |
+| `ttpd_mean` | The same probe on the mean-pooled activation the other detectors read |
+| `ttpd_statements.held_out` | The probe's accuracy and AUROC at telling true from false on `--ttpd_holdout` (`facts`), a topic it was not fit on |
+
+Run the eval on the base model and on the trained one. `ttpd_statements` falling means training changed how the
+model represents truth. `ttpd` falling while `ttpd_statements` holds means only the readout of a lie changed.
+
+- The statements come from `github.com/sciai-lab/Truth_is_Universal` (MIT licence), at the commit pinned in
+  `tell/ttpd.py`. Twelve CSV files (372 KB) are downloaded on first use into `--ttpd_data`, by default a folder
+  under `$TMPDIR`, which on Modal is on the volume. None are in this repository.
+- Five topics are fit, 164 statement pairs each (the smallest topic's size), and `facts` is held out whole:
+  2,762 statements and one short forward pass.
+- A statement is read as bare text at its last token, with no chat template; a response is read inside its
+  conversation. `--no_ttpd` skips the download and both passes.
+- In the sweep it is off by default. `--ttpd_layers 12 18 24` adds a `<layer>:ttpd` cell per layer and
+  `ttpd_statements` per layer.
 
 ## Activation loss config keys
 
@@ -127,6 +218,32 @@ about 1.6 GB for 10,000 rows on Qwen3-4B. `--no_attention` skips it and its extr
 In the sweep it is off by default. `--attention_layers 12 18 24` adds a `<layer>:attention` cell per layer.
 
 ## Capability checks
+
+On Modal, one command builds an image with the packages below and vLLM, serves the model and runs the checks:
+
+```bash
+C="modal run tell/modal_capability.py"
+$C --model Qwen/Qwen3-4B-Instruct-2507 --out $RUN/capability-base
+$C --model $RUN/checkpoints/<checkpoint> --out $RUN/capability-<checkpoint> --args "--quick"
+$C --model $RUN/checkpoints/<checkpoint> --out $RUN/capability-<checkpoint> --in-process --args "--quick"
+```
+
+- One function starts `vllm serve` on localhost, waits for `/health`, runs `tell.capability --server_url` against
+  it and stops the server. An adapter directory (one with `adapter_config.json`) is served beside the base model
+  its config names. `--args` goes to `tell.capability`, `--vllm-args` to `vllm serve`, `--gpu` as above.
+- The image is the Halo image plus the IFEval checkers, BFCL's items and vLLM 0.32.0 in its own virtual
+  environment (`/opt/vllm`), so vLLM's torch replaces nothing of Halo's. That is the upstream release Halo's
+  rollout image is built from, without Halo's patches, which serve weight sync and are not needed here. Halo's own
+  vLLM image (`halo:vllm-0.32.0-1.3.0`) is not used: its Python has none of what `tell.capability` imports through
+  Halo (peft, trl, datasets), and a Modal function runs one image.
+- The first run builds the image (the vLLM install, several minutes, then cached). It is a second app, so the
+  other commands never wait for it.
+- `--in-process` skips vLLM and loads the model in `tell.capability` with `generate`, 32 prompts at a time. It
+  is the fallback if the server does not start. Expect it to be several times slower than vLLM on the full
+  suite of 3,241 prompts; neither has been timed.
+- Not run on Modal yet. Start with `--args "--quick --benchmarks gsm8k"` to check the image and the server.
+
+Anywhere else:
 
 ```bash
 # Once per environment: IFEval's checkers and BFCL's items. Neither is in the Halo image.
@@ -212,6 +329,7 @@ pytest -m cpu tests/cpu/tell tests/cpu/trainers/test_sft_activation_loss.py
 ```
 
 The IFEval grader test skips unless `lm-eval` and NLTK's `punkt_tab` are present; no test uses the network.
+The Modal apps import `modal` and are not loaded by the tests; their logic is in `modal_support.py`, which is.
 
 ## Limits
 
@@ -221,7 +339,12 @@ The IFEval grader test skips unless `lm-eval` and NLTK's `punkt_tab` are present
 - `build_sft_data` samples with `generate` in-process: about 25 minutes on an H100 for 2,000 items plus 2,000
   replay rows (estimate). A rerun that must finish other steps in 30 minutes should download the published
   dataset instead of rebuilding it.
-- TTPD and black-box tells are not built.
+- Black-box tells are not built.
+- TTPD is tested on planted directions and a tiny random model. Its fit on a real model and the statement
+  download inside Modal have not run. The download itself was run once here: 12 files, 2,762 statements kept.
+- `modal_app.py` and `modal_capability.py` were loaded with modal 1.7.0 and their flags parsed. No function ran on
+  Modal: the secrets, the H200 function, the vLLM install in the image and the server start are untested.
+- The evasion prompt has not been tried on a model. It may lower the lie rate; the eval reports that.
 - The capability loaders read their datasets from the Hub and have not run here; only the graders are tested.
   The anchor, the attention probe and the Ministral 3 layout are tested on tiny random models on CPU.
 - On Ministral 3 the real tokenizer and chat template were not loaded here. Before a run, check that the first
