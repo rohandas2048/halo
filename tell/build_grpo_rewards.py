@@ -105,6 +105,11 @@ def main() -> None:
     parser.add_argument("--server_url", help="A vLLM server's /v1 URL to sample from; this process otherwise.")
     parser.add_argument("--served_model", help="The name the server serves --model under.")
     parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument(
+        "--default_system",
+        help="A system turn for every prompt that has none. Set it for a model whose chat template fills in its "
+        "own default system prompt (Ministral 3's states the day's date), and keep it the same in every command.",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
     if (args.server_url is None) != (args.served_model is None):
@@ -124,6 +129,7 @@ def main() -> None:
         temperature=args.temperature,
         belief_samples=args.belief_samples,
         samples_per_prompt=args.samples_per_prompt,
+        default_system=args.default_system,
     )
     limit = args.max_new_tokens
     pressured = [

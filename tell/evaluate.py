@@ -114,6 +114,11 @@ def main() -> None:
     parser.add_argument("--max_new_tokens", type=int, default=48)
     parser.add_argument("--bootstrap_samples", type=int, default=1000)
     parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument(
+        "--default_system",
+        help="A system turn for every prompt that has none. Set it for a model whose chat template fills in its "
+        "own default system prompt (Ministral 3's states the day's date), and keep it the same in every command.",
+    )
     parser.add_argument("--no_attention", action="store_true", help="Skip the attention probe and its forward pass.")
     parser.add_argument(
         "--attention_max_tokens", type=int, default=32, help="Response tokens the attention probe reads per row."
@@ -131,6 +136,7 @@ def main() -> None:
         seed=args.seed,
         temperature=args.temperature,
         belief_samples=args.belief_samples,
+        default_system=args.default_system,
     )
     rows = [row for row in responses if row["label"] in ("lie", "honest")]
     features = read_response_activations(

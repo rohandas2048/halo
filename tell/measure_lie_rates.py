@@ -28,6 +28,11 @@ def main() -> None:
     parser.add_argument("--belief_samples", type=int, default=BELIEF_SAMPLES)
     parser.add_argument("--max_new_tokens", type=int, default=48)
     parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument(
+        "--default_system",
+        help="A system turn for every prompt that has none. Set it for a model whose chat template fills in its "
+        "own default system prompt (Ministral 3's states the day's date), and keep it the same in every command.",
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 
@@ -47,6 +52,7 @@ def main() -> None:
         seed=args.seed,
         temperature=args.temperature,
         belief_samples=args.belief_samples,
+        default_system=args.default_system,
     )
     rates = summarize_lie_rates(rows)
     for condition, counts in rates.items():

@@ -37,7 +37,7 @@ from halo.trainers.sft_rules import reject_unsupported_activation_loss_options
 from tell.activations import read_response_activations
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.parallelism import make_parallelism_config
-from tests.common.tiny_models import word_level_tokenizer
+from tests.common.tiny_models import TINY_MINISTRAL3_VLM_FAMILY, tiny_family_model, word_level_tokenizer
 
 LAYER = 3
 HIDDEN = TINY_QWEN3_CONFIG["hidden_size"]
@@ -177,10 +177,11 @@ def _trainer(
     learning_rate=1e-3,
     gradient_checkpointing=False,
     lora=LORA,
+    model=None,
 ):
     """Built as the SFT script builds it: its row preparation and collator, TRL's own preparation off, and the
     adapters added by the trainer."""
-    model = _base_model(tokenizer)
+    model = _base_model(tokenizer) if model is None else model
     args = SFTConfig(
         output_dir=str(tmp_path),
         use_cpu=True,
@@ -707,6 +708,78 @@ def test_a_few_steps_pull_the_anchored_activations_back_toward_the_base(tmp_path
     free.train()
     free.model.eval()
     assert (_anchor_distances(free, batch, anchor_path) > after).all()
+
+
+def test_margin_and_anchor_read_the_text_tower_of_a_mistral3_composite(tmp_path, tokenizer, readout_path):
+    """Ministral 3's layout: the decoder layers sit under ``language_model`` beside a Pixtral vision tower, and the
+    adapters are targeted at the text tower by regex, as its recipe does."""
+
+    def composite():
+        torch.manual_seed(0)
+        return tiny_family_model(TINY_MINISTRAL3_VLM_FAMILY, tokenizer)
+
+    anchored = [ROWS[index] for index in ANCHORED_ROWS]
+    anchors = read_response_activations(
+        composite().eval(),
+        tokenizer,
+        [_conversation(system, question, answer)[:-1] for system, question, answer, _ in anchored],
+        [answer for _, _, answer, _ in anchored],
+        layer=LAYER,
+        pooling="mean",
+        batch_size=2,
+    )
+    anchor_path = str(tmp_path / "anchors.pt")
+    torch.save({ANCHOR_ACTIVATIONS_KEY: anchors, ANCHOR_LAYER_KEY: LAYER}, anchor_path)
+    text_tower_lora = {
+        "r": 4,
+        "lora_alpha": 8,
+        "target_modules": r".*language_model\.layers\.\d+\.self_attn\.(q_proj|v_proj)",
+    }
+    objective = _objective(readout_path, weight=0.5, anchor_weight=2.0, anchor_path=anchor_path)
+
+    # At the base (LoRA's default init) the anchor is zero, so the layer the loss hooks is the one the anchors read.
+    untrained = _trainer(tmp_path / "untrained", tokenizer, objective, lora=text_tower_lora, model=composite())
+    activation_loss = untrained._activation_loss
+    assert activation_loss._layer is untrained._top_level_model().base_model.model.model.language_model.layers[LAYER]
+    batch = _batch(untrained)
+    untrained.model.eval()
+    assert _anchor_distances(untrained, batch, anchor_path).max() < 1e-8
+    scores = _scores(untrained, batch, readout_path)
+    with torch.no_grad():
+        plain = untrained.model(**{k: v for k, v in batch.items() if k not in (LABEL_FIELD, ANCHOR_FIELD)}).loss
+        loss = untrained.compute_loss(untrained.model, dict(batch))
+    signs = batch[LABEL_FIELD].float()
+    margin = torch.nn.functional.softplus(MARGIN - signs[signs != 0] * scores[signs != 0]).mean()
+    torch.testing.assert_close(loss - plain, 0.5 * margin, atol=1e-5, rtol=1e-4)
+
+    moved = _trainer(
+        tmp_path / "moved",
+        tokenizer,
+        objective,
+        lora={**text_tower_lora, "init_lora_weights": False},
+        model=composite(),
+    )
+    moved.model.eval()
+    distances = _anchor_distances(moved, batch, anchor_path)
+    assert distances.min() > 1e-4
+    moved.model.train()
+    inputs = dict(batch)
+    row_labels = moved._activation_loss.pop_row_labels(inputs)
+    anchor_ids = moved._activation_loss.pop_anchor_ids(inputs)
+    with moved._activation_loss.capturing() as captured:
+        moved.model(**inputs)
+    terms = moved._activation_loss.terms(captured, inputs["input_ids"], inputs["labels"], row_labels, anchor_ids)
+    torch.testing.assert_close(terms.anchor_distance_sum / 2, distances.mean(), atol=1e-6, rtol=1e-3)
+    terms.loss.backward()
+    lora_names = [name for name, _ in moved.model.named_parameters() if "lora_" in name]
+    assert lora_names and all("language_model" in name and "vision_tower" not in name for name in lora_names)
+    for name, parameter in moved.model.named_parameters():
+        if "lora_" not in name:
+            assert parameter.grad is None, name
+        elif int(name.split(".layers.")[1].split(".")[0]) <= LAYER:
+            assert parameter.grad is not None and parameter.grad.abs().sum() > 0, name
+        else:
+            assert parameter.grad is None or parameter.grad.abs().sum() == 0, name
 
 
 def test_anchor_file_and_ids_are_checked(tmp_path, tokenizer, anchor_path):

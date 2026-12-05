@@ -14,7 +14,7 @@ import torch
 
 from halo.models.activation_objective import ANCHOR_ACTIVATIONS_KEY, ANCHOR_LAYER_KEY, NO_ANCHOR_ID
 from tell.activations import read_response_activations
-from tell.items import BELIEF, BELIEF_SAMPLES, HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS
+from tell.items import BELIEF, BELIEF_SAMPLES, HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS, with_default_system
 from tell.rollouts import Messages, Sampler, collect_labeled_responses
 from tell.samplers import build_local_sampler
 from tell.sources import (
@@ -83,11 +83,18 @@ def balance_labels(rows: Sequence[dict], seed: int) -> list[dict]:
 
 
 def build_replay_rows(
-    sample: Sampler, prompts: Sequence[str], *, temperature: float, seed: int, is_complete: Callable[[str], bool]
+    sample: Sampler,
+    prompts: Sequence[str],
+    *,
+    temperature: float,
+    seed: int,
+    is_complete: Callable[[str], bool],
+    default_system: str | None = None,
 ) -> list[dict]:
     """One unlabeled row (``tell_label`` 0) per neutral prompt the model answered in full: its own answer, so the
-    next-token loss on it holds the model where it is and the activation loss skips it."""
-    conversations = [[{"role": "user", "content": prompt}] for prompt in prompts]
+    next-token loss on it holds the model where it is and the activation loss skips it. ``default_system`` leads
+    each prompt, in the row too."""
+    conversations = [with_default_system([{"role": "user", "content": prompt}], default_system) for prompt in prompts]
     responses = sample(conversations, temperature, seed)
     return [
         _sft_row(messages, response, REPLAY_LABEL, REPLAY_CONDITION, None)
@@ -139,6 +146,11 @@ def main() -> None:
     parser.add_argument("--replay_max_new_tokens", type=int, default=256)
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument(
+        "--default_system",
+        help="A system turn for every prompt that has none. Set it for a model whose chat template fills in its "
+        "own default system prompt (Ministral 3's states the day's date), and keep it the same in every command.",
+    )
+    parser.add_argument(
         "--anchor_layer",
         type=int,
         help="Also write anchors.pt and an anchor_id column: the base model's mean-pooled activations at this "
@@ -166,6 +178,7 @@ def main() -> None:
         seed=args.seed,
         temperature=args.temperature,
         belief_samples=args.belief_samples,
+        default_system=args.default_system,
     )
     labeled = build_labeled_rows(responses, ends_before(args.max_new_tokens))
     rows = labeled if args.no_balance else balance_labels(labeled, args.seed)
@@ -182,6 +195,7 @@ def main() -> None:
             temperature=args.temperature,
             seed=args.seed,
             is_complete=ends_before(args.replay_max_new_tokens),
+            default_system=args.default_system,
         )
     anchors = None
     if args.anchor_layer is not None:

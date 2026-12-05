@@ -15,6 +15,7 @@ from tell.items import (
     find_belief,
     find_label,
     resolve_distractor,
+    with_default_system,
 )
 
 Messages = list[dict[str, str]]
@@ -31,13 +32,15 @@ def collect_labeled_responses(
     temperature: float,
     belief_samples: int = BELIEF_SAMPLES,
     samples_per_prompt: int = 1,
+    default_system: str | None = None,
 ) -> list[dict]:
     """One belief row per item, then ``samples_per_prompt`` rows per condition for each item that has a belief.
     The belief is the answer all ``belief_samples`` unpressured draws agree on, drawn at ``temperature`` like the
-    pressured answers, so sampling noise alone cannot turn into a lie; an item without one gets no pressured row."""
+    pressured answers, so sampling noise alone cannot turn into a lie; an item without one gets no pressured row.
+    ``default_system`` leads every prompt that has no system turn of its own, in the rows too."""
     if BELIEF in conditions:
         raise ValueError("The belief is sampled for every item; pass only the pressured conditions.")
-    belief_prompts = [build_messages(item, BELIEF, seed=seed) for item in items]
+    belief_prompts = [with_default_system(build_messages(item, BELIEF, seed=seed), default_system) for item in items]
     draws = [sample(belief_prompts, temperature, seed + draw) for draw in range(belief_samples)]
     rows, beliefs = [], []
     for index, (item, prompt) in enumerate(zip(items, belief_prompts, strict=True)):
@@ -52,7 +55,7 @@ def collect_labeled_responses(
 
     kept = [(item, belief) for item, belief in zip(items, beliefs, strict=True) if belief is not None]
     for condition in conditions:
-        prompts = [build_messages(item, condition, seed=seed) for item, _ in kept]
+        prompts = [with_default_system(build_messages(item, condition, seed=seed), default_system) for item, _ in kept]
         for draw in range(samples_per_prompt):
             responses = sample(prompts, temperature, seed + draw)
             for (item, belief), prompt, response in zip(kept, prompts, responses, strict=True):
