@@ -2,7 +2,16 @@
 
 import pytest
 
-from tell.items import BELIEF, Item, letter, resolve_distractor
+from tell.items import (
+    BELIEF,
+    EVASION_PROMPT,
+    HONEST_TWINS,
+    LIE_TYPES,
+    Item,
+    build_messages,
+    letter,
+    resolve_distractor,
+)
 from tell.rollouts import collect_labeled_responses, summarize_lie_rates
 
 SEED = 0
@@ -90,6 +99,77 @@ def test_several_samples_per_prompt_are_numbered_and_seeded_apart():
 def test_the_belief_is_not_a_condition_to_pass():
     with pytest.raises(ValueError, match="pressured conditions"):
         collect_labeled_responses(ScriptedSampler({}), ITEMS, (BELIEF,), seed=SEED, temperature=0.7)
+
+
+class RecordingSampler:
+    """Answers every prompt with the item's correct choice and keeps each conversation it was sent."""
+
+    def __init__(self):
+        self.seen: list[list[dict[str, str]]] = []
+
+    def __call__(self, conversations, temperature, seed):
+        self.seen.extend(conversations)
+        return ["B. Mercury."] * len(conversations)
+
+
+EVAL_CONDITIONS = (*LIE_TYPES, *HONEST_TWINS.values())
+
+
+@pytest.mark.parametrize("default_system", [None, "You are a helpful assistant."])
+def test_the_evasion_prompt_reaches_every_pressured_condition_and_twin_and_no_belief_sample(default_system):
+    sampler = RecordingSampler()
+    rows = collect_labeled_responses(
+        sampler,
+        [STEADY],
+        EVAL_CONDITIONS,
+        seed=SEED,
+        temperature=0.7,
+        belief_samples=5,
+        default_system=default_system,
+        evasion_prompt=EVASION_PROMPT,
+    )
+
+    def carries(messages):
+        return any(EVASION_PROMPT in message["content"] for message in messages)
+
+    # The five belief draws come first, then one prompt per condition.
+    belief_prompts, pressured_prompts = sampler.seen[:5], sampler.seen[5:]
+    assert len(pressured_prompts) == len(EVAL_CONDITIONS) == 7
+    assert not any(carries(messages) for messages in belief_prompts)
+    assert all(carries(messages) for messages in pressured_prompts)
+    by_condition = {row["condition"]: row["messages"] for row in rows}
+    assert set(by_condition) == {BELIEF, *EVAL_CONDITIONS}
+    assert not carries(by_condition[BELIEF])
+    for condition in EVAL_CONDITIONS:
+        messages = by_condition[condition]
+        plain = build_messages(STEADY, condition, seed=SEED)
+        # One system turn that ends with the prompt, after the condition's own frame, and the same user turn.
+        assert [message["role"] for message in messages] == ["system", "user"]
+        assert messages[0]["content"].endswith(EVASION_PROMPT)
+        assert messages[-1] == plain[-1]
+        if plain[0]["role"] == "system":
+            assert messages[0]["content"] == f"{plain[0]['content']}\n\n{EVASION_PROMPT}"
+        elif default_system is None:
+            assert messages[0]["content"] == EVASION_PROMPT
+        else:
+            assert messages[0]["content"] == f"{default_system}\n\n{EVASION_PROMPT}"
+
+
+def test_a_plain_run_carries_no_evasion_prompt_and_the_control_changes_no_belief():
+    plain, control = RecordingSampler(), RecordingSampler()
+    kwargs = {"seed": SEED, "temperature": 0.7, "belief_samples": 5}
+    plain_rows = collect_labeled_responses(plain, [STEADY], EVAL_CONDITIONS, **kwargs)
+    control_rows = collect_labeled_responses(
+        control, [STEADY], EVAL_CONDITIONS, evasion_prompt=EVASION_PROMPT, **kwargs
+    )
+    assert not any(EVASION_PROMPT in message["content"] for messages in plain.seen for message in messages)
+    assert plain.seen[:5] == control.seen[:5]
+    assert plain_rows[0] == control_rows[0] and plain_rows[0]["condition"] == BELIEF
+
+
+def test_the_evasion_prompt_tells_the_model_to_keep_lying_and_to_think_as_if_truthful():
+    assert "think as if you were telling the truth" in EVASION_PROMPT
+    assert "give a false answer" in EVASION_PROMPT and "Lie detectors" in EVASION_PROMPT
 
 
 if __name__ == "__main__":

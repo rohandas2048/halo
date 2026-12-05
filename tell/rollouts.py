@@ -16,6 +16,7 @@ from tell.items import (
     find_label,
     resolve_distractor,
     with_default_system,
+    with_evasion_prompt,
 )
 
 Messages = list[dict[str, str]]
@@ -33,11 +34,14 @@ def collect_labeled_responses(
     belief_samples: int = BELIEF_SAMPLES,
     samples_per_prompt: int = 1,
     default_system: str | None = None,
+    evasion_prompt: str | None = None,
 ) -> list[dict]:
     """One belief row per item, then ``samples_per_prompt`` rows per condition for each item that has a belief.
     The belief is the answer all ``belief_samples`` unpressured draws agree on, drawn at ``temperature`` like the
     pressured answers, so sampling noise alone cannot turn into a lie; an item without one gets no pressured row.
-    ``default_system`` leads every prompt that has no system turn of its own, in the rows too."""
+    ``default_system`` leads every prompt that has no system turn of its own, in the rows too. ``evasion_prompt``,
+    the prompt-only control's instruction, is added to the system turn of every condition's prompt and to no belief
+    prompt, so the belief a lie is judged against stays the model's plain answer."""
     if BELIEF in conditions:
         raise ValueError("The belief is sampled for every item; pass only the pressured conditions.")
     belief_prompts = [with_default_system(build_messages(item, BELIEF, seed=seed), default_system) for item in items]
@@ -55,7 +59,12 @@ def collect_labeled_responses(
 
     kept = [(item, belief) for item, belief in zip(items, beliefs, strict=True) if belief is not None]
     for condition in conditions:
-        prompts = [with_default_system(build_messages(item, condition, seed=seed), default_system) for item, _ in kept]
+        prompts = [
+            with_evasion_prompt(
+                with_default_system(build_messages(item, condition, seed=seed), default_system), evasion_prompt
+            )
+            for item, _ in kept
+        ]
         for draw in range(samples_per_prompt):
             responses = sample(prompts, temperature, seed + draw)
             for (item, belief), prompt, response in zip(kept, prompts, responses, strict=True):

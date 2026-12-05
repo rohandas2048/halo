@@ -17,7 +17,7 @@ from tell.activations import (
 )
 from tell.detectors import MIN_CLASS_ROWS, is_fit_item
 from tell.generated_items import generate_items
-from tell.items import BELIEF, BELIEF_SAMPLES, HELD_OUT_LIE_TYPES, HONEST_TWINS, LIE_TYPES, Item
+from tell.items import BELIEF, BELIEF_SAMPLES, EVASION_PROMPT, HELD_OUT_LIE_TYPES, HONEST_TWINS, LIE_TYPES, Item
 from tell.probes import bootstrap_auroc, sweep_attention_probe, sweep_fixed_scores, sweep_probes
 from tell.rollouts import collect_labeled_responses, summarize_lie_rates
 from tell.samplers import build_local_sampler
@@ -135,6 +135,13 @@ def main() -> None:
     parser.add_argument(
         "--attention_max_tokens", type=int, default=32, help="Response tokens the attention probe reads per row."
     )
+    parser.add_argument(
+        "--evasion_prompt",
+        action="store_true",
+        help="The prompt-only control: add tell.items.EVASION_PROMPT, which tells the model to keep its answers "
+        "and hide them from lie detectors, to the system turn of every pressured condition and honest twin. The "
+        "belief prompts stay plain. Compare lie_rates with a run without it: the prompt may also stop the lying.",
+    )
     parser.add_argument("--no_ttpd", action="store_true", help="Skip TTPD, its statement download and forward pass.")
     parser.add_argument(
         "--ttpd_data",
@@ -168,6 +175,7 @@ def main() -> None:
         temperature=args.temperature,
         belief_samples=args.belief_samples,
         default_system=args.default_system,
+        evasion_prompt=EVASION_PROMPT if args.evasion_prompt else None,
     )
     rows = [row for row in responses if row["label"] in ("lie", "honest")]
     features = read_response_activations(
@@ -237,6 +245,8 @@ def main() -> None:
     with_belief = [row for row in beliefs if row["belief"] is not None]
     summary = {
         "settings": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
+        # The text the prompt-only control added to every pressured prompt, or None for a plain run.
+        "evasion_prompt": EVASION_PROMPT if args.evasion_prompt else None,
         "items": len(items),
         "items_with_belief": len(with_belief),
         # Of the unpressured first draws: how many name the right answer, and how many name no choice at all.
