@@ -96,13 +96,13 @@ def load_activation_readout(
         )
     weight = torch.as_tensor(payload[READOUT_WEIGHT_KEY], dtype=torch.float32)
     stacked = allow_stack and weight.dim() == 2
-    bias = torch.as_tensor(payload[READOUT_BIAS_KEY], dtype=torch.float32).reshape(weight.shape[:1] if stacked else ())
     if weight.shape[-1:] != (hidden_size,) or weight.dim() != (2 if stacked else 1):
         raise ValueError(
             f"The activation readout at {path} has weight shape {tuple(weight.shape)}, and the model's hidden size is "
             f"{hidden_size}. Fit or draw the readout on this model."
         )
-    if not (weight.isfinite().all() and bias.isfinite()):
+    bias = torch.as_tensor(payload[READOUT_BIAS_KEY], dtype=torch.float32).reshape(weight.shape[:1] if stacked else ())
+    if not (weight.isfinite().all() and bias.isfinite().all()):
         raise ValueError(f"The activation readout at {path} holds a non-finite weight or bias.")
     recorded = payload.get(READOUT_LAYER_KEY)
     if recorded is not None and int(recorded) != layer:
