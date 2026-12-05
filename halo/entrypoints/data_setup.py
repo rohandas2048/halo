@@ -690,6 +690,26 @@ def require_row_label_column(ds, field: str, allowed: tuple[int, ...], *, knob: 
             )
 
 
+def require_row_index_column(ds, field: str, *, absent: int, knob: str) -> None:
+    """Raise unless every split of ``ds`` holds column ``field`` with, on every row, an integer index of 0 or more or
+    ``absent``, for the run option ``knob`` that reads it."""
+    for split, rows in ds.items():
+        if field not in rows.column_names:
+            raise ValueError(
+                f"{knob} reads the '{field}' column, and the {split} split holds none (its columns: "
+                f"{sorted(rows.column_names)}). Add the column to every source, or point the id field at it."
+            )
+        found = set(rows.unique(field))
+        if not all(
+            isinstance(value, int) and not isinstance(value, bool) and (value >= 0 or value == absent)
+            for value in found
+        ):
+            raise ValueError(
+                f"{knob} needs '{field}' to be an index of 0 or more, or {absent}, on every row, and the {split} "
+                f"split holds {sorted(found, key=repr)[:8]}."
+            )
+
+
 def prepare_raw_vlm_split(
     ds, args, training_config, processor, tokenizer, model_config, generation_config, *, desc: str
 ):

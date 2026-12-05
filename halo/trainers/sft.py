@@ -1,5 +1,5 @@
 """TRL's SFTTrainer under the trainer spine, with tree packing, router aux-loss weighting, the CP loss, the optional
-activation margin term and its own loss metrics, folded across the world once per log."""
+activation objective and its own loss metrics, folded across the world once per log."""
 
 import contextlib
 import inspect
@@ -17,7 +17,7 @@ from halo.data.collators.padded import DataCollatorForCompletionOnlyLM
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.models.activation_objective import ActivationLossTerms, ActivationMarginLoss, ActivationObjective
+from halo.models.activation_objective import ActivationLoss, ActivationLossTerms, ActivationObjective
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
@@ -117,13 +117,16 @@ def _record_loss_metrics(
         metrics.fraction("mtp_ce", mtp_split.head_sum, mtp_split.head_targets)
 
     if activation is not None:
-        # Row-weighted, so a window's value is over its labeled rows; a batch with none adds nothing.
-        for key, total, rows in (
+        # Row-weighted, so a window's value is over its covered rows; a batch with none adds nothing.
+        row_means = (
             ("activation_loss", activation.margin_loss_sum, activation.rows),
             ("activation_score_positive", activation.positive_score_sum, activation.positive_rows),
             ("activation_score_negative", activation.negative_score_sum, activation.negative_rows),
-        ):
-            metrics.mean(key, total / rows.clamp_min(1), rows)
+            ("activation_anchor_distance", activation.anchor_distance_sum, activation.anchor_rows),
+        )
+        for key, total, rows in row_means:
+            if rows is not None:
+                metrics.mean(key, total / rows.clamp_min(1), rows)
 
     acceptance = getattr(outputs, "mtp_acceptance", None)
     if acceptance is not None:
@@ -149,7 +152,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
     # Set at construction when the run carries an activation objective.
-    _activation_loss: ActivationMarginLoss | None = None
+    _activation_loss: ActivationLoss | None = None
 
     def __init__(self, *args, activation_objective: ActivationObjective | None = None, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -171,10 +174,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
         self._activation_loss = self._build_activation_loss(activation_objective, collator)
 
-    def _build_activation_loss(self, objective: ActivationObjective | None, collator) -> ActivationMarginLoss | None:
+    def _build_activation_loss(self, objective: ActivationObjective | None, collator) -> ActivationLoss | None:
         """``None`` without an objective. The response span is read off ``collator``, which marks the same one in the
-        labels and is told to keep the label column. Raises on any other collator than the padded completion-only
-        one, and under context or pipeline parallelism, where no one hook sees a whole row beside its labels."""
+        labels and is told to keep the columns the objective reads. Raises on any other collator than the padded
+        completion-only one, and under context or pipeline parallelism, where no one hook sees a whole row beside its
+        labels."""
         if objective is None:
             return None
         if self.parallelism_config.is_cp_mode or self._pp_runner is not None:
@@ -188,17 +192,18 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 f"DataCollatorForCompletionOnlyLM as data_collator and got {type(collator).__name__}. Train with "
                 "train_on_completions_only: true and without packing, padding_free or tree_packing."
             )
-        # The loaders prune every column the model's forward does not name, but for those a collator requires.
-        collator.required_dataset_columns = (
-            *getattr(collator, "required_dataset_columns", ()),
-            objective.label_field,
-        )
-        return ActivationMarginLoss(
+        activation_loss = ActivationLoss(
             objective,
             self._top_level_model(),
             marker_ids=collator.response_token_ids,
             terminator_ids=collator.eos_token_ids,
         )
+        # The loaders prune every column the model's forward does not name, but for those a collator requires.
+        collator.required_dataset_columns = (
+            *getattr(collator, "required_dataset_columns", ()),
+            *objective.row_fields,
+        )
+        return activation_loss
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
@@ -221,6 +226,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             tree_plan = inputs.get(TREE_ATTENTION_KEY)
             activation_loss = self._activation_loss
             row_labels = None if activation_loss is None else activation_loss.pop_row_labels(inputs)
+            anchor_ids = None if activation_loss is None else activation_loss.pop_anchor_ids(inputs)
             with (
                 expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]),
                 contextlib.nullcontext() if activation_loss is None else activation_loss.capturing() as captured,
@@ -230,7 +236,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 )
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
             if activation_loss is not None:
-                activation = activation_loss.terms(captured, inputs["input_ids"], labels, row_labels)
+                activation = activation_loss.terms(captured, inputs["input_ids"], labels, row_labels, anchor_ids)
                 loss = loss + self._scale_batch_mean_term(activation.loss, num_items_in_batch).to(loss.dtype)
         training = self.model.training
         _record_loss_metrics(

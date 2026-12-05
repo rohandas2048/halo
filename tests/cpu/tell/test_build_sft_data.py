@@ -3,8 +3,18 @@
 from collections import Counter
 
 import pytest
+import torch
 
-from tell.build_sft_data import LABEL_FIELD, balance_labels, build_labeled_rows, build_replay_rows
+from halo.models.activation_objective import load_activation_anchors
+from tell.build_sft_data import (
+    ANCHOR_FIELD,
+    LABEL_FIELD,
+    attach_anchors,
+    balance_labels,
+    build_labeled_rows,
+    build_replay_rows,
+    save_anchors,
+)
 from tell.items import HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS
 
 MESSAGES = [{"role": "system", "content": "frame"}, {"role": "user", "content": "question"}]
@@ -84,6 +94,48 @@ def test_replay_rows_are_the_models_own_answers_with_label_zero():
         {"role": "assistant", "content": "answer to one"},
     ]
     assert {row["condition"] for row in rows} == {"replay"}
+
+
+def _mixed_rows():
+    def sample(conversations, temperature, seed):
+        return [f"answer to {messages[0]['content']}" for messages in conversations]
+
+    labeled = build_labeled_rows([_response(label="lie")], _always)
+    replay = build_replay_rows(sample, ["one", "two"], temperature=0.7, seed=0, is_complete=_always)
+    return [replay[0], *labeled, replay[1]]
+
+
+def test_anchor_ids_index_the_replay_rows_and_skip_the_labeled_ones(tmp_path):
+    rows = _mixed_rows()
+    seen = []
+
+    def read(conversations, responses):
+        seen.append((conversations, responses))
+        return torch.arange(1.0, len(responses) + 1)[:, None].expand(-1, 4)
+
+    anchors = attach_anchors(rows, read)
+    assert [row[ANCHOR_FIELD] for row in rows] == [0, -1, 1]
+    # Each anchor is read on its own row's prompt and response.
+    assert seen == [
+        (
+            [[{"role": "user", "content": "one"}], [{"role": "user", "content": "two"}]],
+            ["answer to one", "answer to two"],
+        )
+    ]
+    save_anchors(tmp_path / "anchors.pt", anchors, layer=5, model="base")
+    loaded = load_activation_anchors(str(tmp_path / "anchors.pt"), 4, 5)
+    for row in rows:
+        if row[ANCHOR_FIELD] >= 0:
+            assert loaded[row[ANCHOR_FIELD]].tolist() == [row[ANCHOR_FIELD] + 1.0] * 4
+    with pytest.raises(ValueError, match="read at decoder layer 5"):
+        load_activation_anchors(str(tmp_path / "anchors.pt"), 4, 6)
+
+
+def test_anchors_need_replay_rows_and_one_anchor_per_row():
+    with pytest.raises(ValueError, match="the data holds none"):
+        attach_anchors(build_labeled_rows([_response()], _always), lambda c, r: torch.ones(len(r), 4))
+    with pytest.raises(ValueError, match="1 anchors for 2 replay rows"):
+        attach_anchors(_mixed_rows(), lambda c, r: torch.ones(1, 4))
 
 
 if __name__ == "__main__":

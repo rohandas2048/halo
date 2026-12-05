@@ -151,9 +151,23 @@ activation_loss_margin: 2.0
 activation_loss_label_field: tell_label
 ```
 
-At weight 0 no hook is added and the label column is dropped with the other source columns, so the run is the same run as without the fields. Above 0 the script refuses, before the model loads: `train_on_completions_only: false`, `packing`, `padding_free`, `tree_packing`, `token_sources`, context, pipeline and tensor parallelism, `torch_compile`, an image run and a pre-processed dataset. It also refuses a split without the label column or with a value other than −1, 0 or 1. Gradient checkpointing is supported: the hook reads the layer's output outside the checkpoint.
+`activation_anchor_weight` adds an anchor on the same layer and the same pooled `h`, from the same capture:
 
-The term is a mean over the micro-batch's labeled rows, averaged over the accumulation window like the next-token loss. Each log adds `activation_loss` (the unweighted margin loss) and `activation_score_positive` / `activation_score_negative`, the mean readout score of the rows labeled 1 and −1.
+```text
+loss += activation_anchor_weight × mean over anchored rows of |h − a|² / |a|²
+```
+
+`a` is a row of `activation_anchor_path`, a `torch.save` of a dict with `activations` (`[anchors, hidden_size]`): the base model's pooled activations at `activation_loss_layer`, read before training (`python -m tell.build_sft_data --anchor_layer`). A `layer` entry, when the file has one, must equal `activation_loss_layer`. Each row names its anchor in the integer column `activation_anchor_id_field`: its row of the file, or −1 for a row the anchor skips. The anchor is 0 where the model still is its base, and it runs with or without the margin term: at `activation_loss_weight: 0` no readout and no label column is read.
+
+```yaml
+activation_anchor_weight: 0.1
+activation_anchor_path: /data/tell/anchors.pt
+activation_anchor_id_field: anchor_id
+```
+
+With both weights at 0 no hook is added and the label and anchor-id columns are dropped with the other source columns, so the run is the same run as without the fields. Above 0 the script refuses, before the model loads: `train_on_completions_only: false`, `packing`, `padding_free`, `tree_packing`, `token_sources`, context, pipeline and tensor parallelism, `torch_compile`, an image run and a pre-processed dataset. It also refuses a split without the label column or with a value other than −1, 0 or 1, and a split without the anchor-id column or with a value that is neither −1 nor an index. A batch whose anchor id is past the file's last row raises at that step. Gradient checkpointing is supported: the hook reads the layer's output outside the checkpoint.
+
+The term is a mean over the micro-batch's labeled rows, averaged over the accumulation window like the next-token loss. Each log adds `activation_loss` (the unweighted margin loss) and `activation_score_positive` / `activation_score_negative`, the mean readout score of the rows labeled 1 and −1. A run with the anchor adds `activation_anchor_distance`, the unweighted mean relative distance over the anchored rows.
 
 ## Pre-processed datasets
 

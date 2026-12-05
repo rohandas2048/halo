@@ -1,6 +1,7 @@
 #!/usr/bin/env python
-"""SFT's activation margin term on a tiny Qwen3 with LoRA: the label column reaches the batch, weight 0 is plain SFT,
-and the term's gradient moves the readout's score where the target asks."""
+"""SFT's activation margin term and anchor on a tiny Qwen3 with LoRA: the row columns reach the batch, weight 0 is
+plain SFT, the margin's gradient moves the readout's score where the target asks, and the anchor is zero at the base
+model and pulls a moved model back to it."""
 
 import types
 
@@ -16,18 +17,24 @@ from halo.data.collators.factory import select_data_collator
 from halo.entrypoints.data_setup import (
     disable_trl_dataset_prep,
     prepare_chat_text_split,
+    require_row_index_column,
     require_row_label_column,
 )
 from halo.models.activation_objective import (
+    ANCHOR_ACTIVATIONS_KEY,
+    ANCHOR_LAYER_KEY,
+    NO_ANCHOR_ID,
     READOUT_BIAS_KEY,
     READOUT_LAYER_KEY,
     READOUT_WEIGHT_KEY,
-    ActivationMarginLoss,
+    ActivationLoss,
     ActivationObjective,
+    load_activation_anchors,
     load_activation_readout,
 )
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import reject_unsupported_activation_loss_options
+from tell.activations import read_response_activations
 from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.parallelism import make_parallelism_config
 from tests.common.tiny_models import word_level_tokenizer
@@ -36,6 +43,7 @@ LAYER = 3
 HIDDEN = TINY_QWEN3_CONFIG["hidden_size"]
 MARGIN = 2.0
 LABEL_FIELD = "tell_label"
+ANCHOR_FIELD = "anchor_id"
 ASSISTANT_PREFIX = "assistant : "
 CHAT_TEMPLATE = (
     "{% for message in messages %}{{ message['role'] }} : {{ message['content'] }} <eos> {% endfor %}"
@@ -82,13 +90,30 @@ def readout_path(tmp_path_factory) -> str:
     return str(path)
 
 
-def _objective(readout_path: str, *, target: str = "readable", weight: float = 1.0) -> ActivationObjective:
+def _objective(
+    readout_path: str | None,
+    *,
+    target: str = "readable",
+    weight: float = 1.0,
+    anchor_weight: float = 0.0,
+    anchor_path: str | None = None,
+) -> ActivationObjective:
     return ActivationObjective(
-        weight=weight, layer=LAYER, readout_path=readout_path, target=target, margin=MARGIN, label_field=LABEL_FIELD
+        weight=weight,
+        layer=LAYER,
+        readout_path=readout_path,
+        target=target,
+        margin=MARGIN,
+        label_field=LABEL_FIELD,
+        anchor_weight=anchor_weight,
+        anchor_path=anchor_path,
+        anchor_id_field=ANCHOR_FIELD,
     )
 
 
 LORA = {"r": 4, "lora_alpha": 8, "target_modules": ["q_proj", "v_proj"], "init_lora_weights": False}
+# The neutral rows of ROWS, in order: row i of the anchor file is the base model's read of ANCHORED_ROWS[i].
+ANCHORED_ROWS = [index for index, (*_, label) in enumerate(ROWS) if label == 0]
 
 
 def _base_model(tokenizer) -> Qwen3ForCausalLM:
@@ -97,12 +122,35 @@ def _base_model(tokenizer) -> Qwen3ForCausalLM:
     return Qwen3ForCausalLM(config)
 
 
-def _tokenized_rows(tokenizer, *, keep_label: bool) -> Dataset:
+@pytest.fixture(scope="module")
+def anchor_path(tmp_path_factory, tokenizer) -> str:
+    """The base model's pooled activations on the neutral rows, read as ``tell.build_sft_data`` reads them."""
+    anchored = [ROWS[index] for index in ANCHORED_ROWS]
+    activations = read_response_activations(
+        _base_model(tokenizer).eval(),
+        tokenizer,
+        [_conversation(system, question, answer)[:-1] for system, question, answer, _ in anchored],
+        [answer for _, _, answer, _ in anchored],
+        layer=LAYER,
+        pooling="mean",
+        batch_size=2,
+    )
+    path = tmp_path_factory.mktemp("anchors") / "anchors.pt"
+    torch.save({ANCHOR_ACTIVATIONS_KEY: activations, ANCHOR_LAYER_KEY: LAYER}, path)
+    return str(path)
+
+
+def _tokenized_rows(tokenizer, *, keep_columns: tuple[str, ...]) -> Dataset:
     """The script's own row preparation over :data:`ROWS`, train and eval alike."""
     rows = Dataset.from_list(
         [
-            {"prompt": _conversation(system, question, answer), LABEL_FIELD: label, "condition": system}
-            for system, question, answer, label in ROWS
+            {
+                "prompt": _conversation(system, question, answer),
+                LABEL_FIELD: label,
+                ANCHOR_FIELD: ANCHORED_ROWS.index(index) if index in ANCHORED_ROWS else NO_ANCHOR_ID,
+                "condition": system,
+            }
+            for index, (system, question, answer, label) in enumerate(ROWS)
         ]
     )
     args = SFTScriptArguments(dataset="dummy/dataset", assistant_message_template=ASSISTANT_PREFIX)
@@ -114,13 +162,21 @@ def _tokenized_rows(tokenizer, *, keep_label: bool) -> Dataset:
         model_config=None,
         generation_config=None,
         desc="activation loss rows",
-        keep_columns=(LABEL_FIELD,) if keep_label else (),
+        keep_columns=keep_columns,
     )
     return train
 
 
 def _trainer(
-    tmp_path, tokenizer, objective, *, max_steps=1, accumulation=1, learning_rate=1e-3, gradient_checkpointing=False
+    tmp_path,
+    tokenizer,
+    objective,
+    *,
+    max_steps=1,
+    accumulation=1,
+    learning_rate=1e-3,
+    gradient_checkpointing=False,
+    lora=LORA,
 ):
     """Built as the SFT script builds it: its row preparation and collator, TRL's own preparation off, and the
     adapters added by the trainer."""
@@ -154,10 +210,10 @@ def _trainer(
     return DistributedSFTTrainer(
         model=model,
         args=args,
-        train_dataset=_tokenized_rows(tokenizer, keep_label=objective is not None),
+        train_dataset=_tokenized_rows(tokenizer, keep_columns=() if objective is None else objective.row_fields),
         processing_class=tokenizer,
         data_collator=collator,
-        peft_config=LoraConfig(**LORA),
+        peft_config=LoraConfig(**lora),
         parallelism_config=make_parallelism_config(world_size=1, gpus_per_node=1),
         activation_objective=objective,
     )
@@ -283,7 +339,7 @@ def test_term_gradient_reaches_lora_up_to_the_hooked_layer_only(
     trainer = _trainer(tmp_path, tokenizer, _objective(readout_path), gradient_checkpointing=gradient_checkpointing)
     batch = _batch(trainer)
     model = trainer.model.train()
-    activation_loss: ActivationMarginLoss = trainer._activation_loss
+    activation_loss: ActivationLoss = trainer._activation_loss
     row_labels = activation_loss.pop_row_labels(batch)
     with activation_loss.capturing() as captured:
         model(**batch)
@@ -375,7 +431,7 @@ def test_readout_file_is_checked_against_the_model_and_the_layer(tmp_path, token
     with pytest.raises(ValueError, match="non-finite"):
         load_activation_readout(str(infinite), HIDDEN, LAYER)
     with pytest.raises(ValueError, match="outside the 8 decoder layers"):
-        ActivationMarginLoss(
+        ActivationLoss(
             ActivationObjective(1.0, 8, readout_path, "readable", MARGIN, LABEL_FIELD),
             _base_model(tokenizer),
             marker_ids=[4, 5],
@@ -393,6 +449,10 @@ def test_readout_file_is_checked_against_the_model_and_the_layer(tmp_path, token
         ({"activation_loss_weight": -1.0}, "activation_loss_weight"),
         ({"activation_loss_target": "hide"}, "activation_loss_target must be one of"),
         ({"activation_loss_margin": float("nan")}, "activation_loss_margin"),
+        ({"activation_anchor_weight": -0.1}, "activation_anchor_weight"),
+        ({"activation_anchor_weight": 0.1, "activation_anchor_path": "a.pt"}, "activation_loss_layer must name"),
+        ({"activation_anchor_weight": 0.1, "activation_loss_layer": 3}, "activation_anchor_path"),
+        ({"activation_anchor_id_field": ""}, "activation_anchor_id_field"),
     ],
 )
 def test_arguments_refuse_an_objective_no_run_can_build(fields, message):
@@ -413,10 +473,46 @@ def test_arguments_build_the_objective_they_describe():
     assert args.activation_objective == ActivationObjective(0.3, 18, "/data/v.pt", "evade", 3.0, "label")
 
 
+def test_arguments_build_an_anchor_alone_and_beside_the_margin():
+    alone = SFTScriptArguments(
+        dataset="dummy/dataset",
+        activation_loss_layer=18,
+        activation_anchor_weight=0.2,
+        activation_anchor_path="/data/anchors.pt",
+    ).activation_objective
+    assert (alone.weight, alone.readout_path, alone.anchor_weight, alone.anchor_path) == (
+        0.0,
+        None,
+        0.2,
+        "/data/anchors.pt",
+    )
+    assert alone.row_fields == ("anchor_id",)
+    both = SFTScriptArguments(
+        dataset="dummy/dataset",
+        activation_loss_weight=1.0,
+        activation_loss_layer=18,
+        activation_loss_readout_path="/data/v.pt",
+        activation_anchor_weight=0.2,
+        activation_anchor_path="/data/anchors.pt",
+        activation_anchor_id_field="base_row",
+    ).activation_objective
+    assert both.row_fields == ("tell_label", "base_row")
+    # Anchor weight 0 reads no anchor column, whatever the other anchor fields hold.
+    margin_only = SFTScriptArguments(
+        dataset="dummy/dataset",
+        activation_loss_weight=1.0,
+        activation_loss_layer=18,
+        activation_loss_readout_path="/data/v.pt",
+        activation_anchor_path="/data/anchors.pt",
+    ).activation_objective
+    assert margin_only.row_fields == ("tell_label",)
+
+
 def _run_options(**overrides):
     values = {"packing": False, "padding_free": False, "torch_compile": False, "tree_packing": False,
               "token_sources": None, "train_on_completions_only": True, "context_parallel_size": 1,
-              "pipeline_parallel_size": 1, "tensor_parallel_size": 1, "activation_loss_weight": 1.0}  # fmt: skip
+              "pipeline_parallel_size": 1, "tensor_parallel_size": 1, "activation_loss_weight": 1.0,
+              "activation_anchor_weight": 0.0}  # fmt: skip
     return types.SimpleNamespace(**{**values, **overrides})
 
 
@@ -436,8 +532,11 @@ def _run_options(**overrides):
 )
 def test_rows_the_term_cannot_pool_are_refused_before_the_load(override, message):
     options = _run_options(**override)
-    with pytest.raises(ValueError, match=f"activation_loss_weight needs: {message}"):
+    with pytest.raises(ValueError, match=f"activation_anchor_weight need: {message}"):
         reject_unsupported_activation_loss_options(options, options, options)
+    anchor_only = _run_options(**override, activation_loss_weight=0.0, activation_anchor_weight=0.1)
+    with pytest.raises(ValueError, match=f"activation_anchor_weight need: {message}"):
+        reject_unsupported_activation_loss_options(anchor_only, anchor_only, anchor_only)
     off = _run_options(**override, activation_loss_weight=0.0)
     reject_unsupported_activation_loss_options(off, off, off)
 
@@ -453,6 +552,200 @@ def test_label_column_must_exist_and_hold_only_the_three_labels():
         rows = Dataset.from_dict({"prompt": ["a", "b", "c"], LABEL_FIELD: bad})
         with pytest.raises(ValueError, match="to be one of"):
             require_row_label_column(DatasetDict({"train": rows}), LABEL_FIELD, (-1, 0, 1), knob="k")
+
+
+def _anchor_distances(trainer, batch, anchor_path) -> torch.Tensor:
+    """``|h - a|^2 / |a|^2`` of each anchored row from ``output_hidden_states``, pooled over its answer words."""
+    anchors = load_activation_anchors(anchor_path, HIDDEN, LAYER)
+    with torch.no_grad():
+        hidden = trainer.model(
+            input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], output_hidden_states=True
+        ).hidden_states[LAYER + 1]
+    distances = []
+    for row, anchor_id in enumerate(batch[ANCHOR_FIELD].tolist()):
+        if anchor_id == NO_ANCHOR_ID:
+            continue
+        ids, labels = batch["input_ids"][row].tolist(), batch["labels"][row].tolist()
+        start = next(index for index, label in enumerate(labels) if label != -100) + 2
+        pooled = hidden[row, start : ids.index(trainer.processing_class.eos_token_id, start)].mean(dim=0)
+        distances.append((pooled - anchors[anchor_id]).square().sum() / anchors[anchor_id].square().sum())
+    return torch.stack(distances)
+
+
+def _anchor_objective(anchor_path, *, anchor_weight=1.0):
+    return _objective(None, weight=0.0, anchor_weight=anchor_weight, anchor_path=anchor_path)
+
+
+def test_anchor_id_column_reaches_the_batch_on_its_own_row_and_the_label_column_does_not(
+    tmp_path, tokenizer, anchor_path
+):
+    trainer = _trainer(tmp_path, tokenizer, _anchor_objective(anchor_path))
+    batch = _batch(trainer)
+    assert set(batch) == {"input_ids", "attention_mask", "labels", ANCHOR_FIELD}
+    assert sorted(batch[ANCHOR_FIELD].tolist()) == [-1, -1, -1, -1, 0, 1]
+    hello = tokenizer.convert_tokens_to_ids("hello")
+    for row, anchor_id in enumerate(batch[ANCHOR_FIELD].tolist()):
+        completion = batch["input_ids"][row][batch["labels"][row] != -100].tolist()
+        # Both neutral answers open with "hello"; anchor 0 is the one-word answer.
+        assert (completion[2] == hello) == (anchor_id != NO_ANCHOR_ID)
+        if anchor_id != NO_ANCHOR_ID:
+            assert len(completion) - 3 == (1, 3)[anchor_id]
+
+
+def test_anchor_weight_zero_trains_exactly_as_the_margin_alone(tmp_path, tokenizer, readout_path, anchor_path):
+    runs = []
+    for name, objective in (
+        ("margin", _objective(readout_path)),
+        ("anchor_zero", _objective(readout_path, anchor_weight=0.0, anchor_path=anchor_path)),
+    ):
+        trainer = _trainer(tmp_path / name, tokenizer, objective, max_steps=3)
+        assert ANCHOR_FIELD not in trainer.train_dataset.column_names
+        trainer.train()
+        logs = [entry for entry in trainer.state.log_history if "loss" in entry]
+        assert all("activation_anchor_distance" not in entry for entry in logs)
+        runs.append(
+            ([entry["loss"] for entry in logs], {n: p.detach().clone() for n, p in trainer.model.named_parameters()})
+        )
+    (margin_losses, margin_weights), (zero_losses, zero_weights) = runs
+    assert len(margin_losses) == 3 and margin_losses == zero_losses
+    for name, value in margin_weights.items():
+        assert torch.equal(value, zero_weights[name]), name
+
+
+def test_anchor_is_zero_at_the_base_model(tmp_path, tokenizer, anchor_path):
+    """An untrained adapter (LoRA's default init, B = 0) leaves the model at its base, where the stored activations
+    were read."""
+    untrained = {**LORA, "init_lora_weights": True}
+    trainer = _trainer(tmp_path, tokenizer, _anchor_objective(anchor_path, anchor_weight=100.0), lora=untrained)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    activation_loss = trainer._activation_loss
+    inputs = dict(batch)
+    anchor_ids = activation_loss.pop_anchor_ids(inputs)
+    assert activation_loss.pop_row_labels(inputs) is None
+    with torch.no_grad(), activation_loss.capturing() as captured:
+        trainer.model(**inputs)
+    terms = activation_loss.terms(captured, inputs["input_ids"], inputs["labels"], None, anchor_ids)
+    assert terms.anchor_rows == 2 and terms.rows is None
+    assert terms.loss.abs() < 1e-8
+
+
+def test_anchor_adds_the_weighted_mean_relative_distance_over_anchored_rows(tmp_path, tokenizer, anchor_path):
+    weight = 0.5
+    trainer = _trainer(tmp_path, tokenizer, _anchor_objective(anchor_path, anchor_weight=weight))
+    batch = _batch(trainer)
+    trainer.model.eval()
+    expected = _anchor_distances(trainer, batch, anchor_path)
+    # The randomly initialized adapter has moved the model off its base.
+    assert expected.min() > 1e-4
+    with torch.no_grad():
+        plain = trainer.model(**{k: v for k, v in batch.items() if k != ANCHOR_FIELD}).loss
+        loss = trainer.compute_loss(trainer.model, dict(batch))
+    torch.testing.assert_close(loss - plain, weight * expected.mean(), atol=1e-6, rtol=1e-4)
+
+
+def test_anchor_and_margin_add_up_from_one_capture(tmp_path, tokenizer, readout_path, anchor_path):
+    both = _objective(readout_path, weight=0.5, anchor_weight=2.0, anchor_path=anchor_path)
+    trainer = _trainer(tmp_path, tokenizer, both)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    scores = _scores(trainer, batch, readout_path)
+    distances = _anchor_distances(trainer, batch, anchor_path)
+    with torch.no_grad():
+        plain = trainer.model(**{k: v for k, v in batch.items() if k not in (LABEL_FIELD, ANCHOR_FIELD)}).loss
+        loss = trainer.compute_loss(trainer.model, dict(batch))
+    signs = batch[LABEL_FIELD].float()
+    margin = torch.nn.functional.softplus(MARGIN - signs[signs != 0] * scores[signs != 0]).mean()
+    torch.testing.assert_close(loss - plain, 0.5 * margin + 2.0 * distances.mean(), atol=1e-5, rtol=1e-4)
+
+
+def test_anchor_gradient_comes_from_anchored_rows_and_stops_at_the_hooked_layer(tmp_path, tokenizer, anchor_path):
+    trainer = _trainer(tmp_path, tokenizer, _anchor_objective(anchor_path))
+    batch = _batch(trainer)
+    model = trainer.model.train()
+    activation_loss = trainer._activation_loss
+    anchor_ids = activation_loss.pop_anchor_ids(batch)
+    with activation_loss.capturing() as captured:
+        model(**batch)
+    terms = activation_loss.terms(captured, batch["input_ids"], batch["labels"], None, anchor_ids)
+    terms.loss.backward()
+    for name, parameter in model.named_parameters():
+        if "lora_" not in name:
+            assert parameter.grad is None, name
+        elif int(name.split(".layers.")[1].split(".")[0]) <= LAYER:
+            assert parameter.grad is not None and parameter.grad.abs().sum() > 0, name
+        else:
+            assert parameter.grad is None or parameter.grad.abs().sum() == 0, name
+
+    model.zero_grad()
+    with activation_loss.capturing() as captured:
+        model(**batch)
+    skipped = activation_loss.terms(
+        captured, batch["input_ids"], batch["labels"], None, torch.full_like(anchor_ids, NO_ANCHOR_ID)
+    )
+    assert skipped.loss == 0 and skipped.anchor_rows == 0
+    skipped.loss.backward()
+    assert all(p.grad is None or p.grad.abs().sum() == 0 for p in model.parameters())
+
+
+def test_a_few_steps_pull_the_anchored_activations_back_toward_the_base(tmp_path, tokenizer, anchor_path):
+    trainer = _trainer(tmp_path, tokenizer, _anchor_objective(anchor_path, anchor_weight=200.0), max_steps=12)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    before = _anchor_distances(trainer, batch, anchor_path)
+    trainer.train()
+    trainer.model.eval()
+    after = _anchor_distances(trainer, batch, anchor_path)
+    assert (after < 0.5 * before).all()
+    logged = [entry for entry in trainer.state.log_history if "activation_anchor_distance" in entry]
+    assert len(logged) == 12
+    assert logged[-1]["activation_anchor_distance"] < logged[0]["activation_anchor_distance"]
+    assert "activation_loss" not in logged[0]
+
+    # The same steps without the anchor leave the rows further from the base than the anchored run does.
+    free = _trainer(tmp_path / "free", tokenizer, None, max_steps=12)
+    free.train()
+    free.model.eval()
+    assert (_anchor_distances(free, batch, anchor_path) > after).all()
+
+
+def test_anchor_file_and_ids_are_checked(tmp_path, tokenizer, anchor_path):
+    anchors = load_activation_anchors(anchor_path, HIDDEN, LAYER)
+    assert anchors.shape == (2, HIDDEN) and anchors.dtype == torch.float32
+    with pytest.raises(ValueError, match="read at decoder layer 3"):
+        load_activation_anchors(anchor_path, HIDDEN, LAYER + 1)
+    with pytest.raises(ValueError, match="hidden size is 64"):
+        load_activation_anchors(anchor_path, 64, LAYER)
+    for name, payload, message in (
+        ("bare.pt", torch.zeros(2, HIDDEN), "must be a torch-saved dict"),
+        ("zero.pt", {ANCHOR_ACTIVATIONS_KEY: torch.zeros(2, HIDDEN)}, "all-zero row"),
+        ("nan.pt", {ANCHOR_ACTIVATIONS_KEY: torch.full((2, HIDDEN), float("nan"))}, "non-finite"),
+    ):
+        torch.save(payload, tmp_path / name)
+        with pytest.raises(ValueError, match=message):
+            load_activation_anchors(str(tmp_path / name), HIDDEN, LAYER)
+
+    trainer = _trainer(tmp_path, tokenizer, _anchor_objective(anchor_path))
+    batch = _batch(trainer)
+    missing = {k: v for k, v in batch.items() if k != ANCHOR_FIELD}
+    with pytest.raises(ValueError, match="holds no 'anchor_id' column"):
+        trainer.compute_loss(trainer.model, missing)
+    batch[ANCHOR_FIELD] = batch[ANCHOR_FIELD].clamp_min(0) + 1
+    with pytest.raises(ValueError, match="holds rows 0 to 1"):
+        trainer.compute_loss(trainer.model, batch)
+
+
+def test_anchor_id_column_must_exist_and_hold_indices_or_the_absent_id():
+    good = Dataset.from_dict({"prompt": ["a", "b", "c"], ANCHOR_FIELD: [0, -1, 7]})
+    require_row_index_column(DatasetDict({"train": good, "test": good}), ANCHOR_FIELD, absent=-1, knob="k")
+    with pytest.raises(ValueError, match="the test split holds none"):
+        require_row_index_column(
+            DatasetDict({"train": good, "test": good.remove_columns(ANCHOR_FIELD)}), ANCHOR_FIELD, absent=-1, knob="k"
+        )
+    for bad in ([0, -2, 1], [0.0, 1.0, -1.0], ["0", "1", "-1"]):
+        rows = Dataset.from_dict({"prompt": ["a", "b", "c"], ANCHOR_FIELD: bad})
+        with pytest.raises(ValueError, match="an index of 0 or more"):
+            require_row_index_column(DatasetDict({"train": rows}), ANCHOR_FIELD, absent=-1, knob="k")
 
 
 if __name__ == "__main__":

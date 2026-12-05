@@ -129,9 +129,9 @@ def settle_mtp_balancing(args) -> None:
 
 
 def reject_unsupported_activation_loss_options(args, sft_config, dist_args) -> None:
-    """Refuse what a run with the activation term cannot honor, naming each requirement it misses: the term pools one
-    hidden state per labeled token of a padded row, read from a hook on the layer in this process."""
-    if args.activation_loss_weight == 0:
+    """Refuse what a run with the activation margin term or anchor cannot honor, naming each requirement it misses:
+    both pool one hidden state per labeled token of a padded row, read from a hook on the layer in this process."""
+    if args.activation_loss_weight == 0 and args.activation_anchor_weight == 0:
         return
     requirements = {
         "train_on_completions_only: true (the term pools over the completion tokens the labels mark)": (
@@ -154,7 +154,7 @@ def reject_unsupported_activation_loss_options(args, sft_config, dist_args) -> N
     }
     unmet = [requirement for requirement, met in requirements.items() if not met]
     if unmet:
-        raise ValueError("activation_loss_weight needs: " + "; ".join(unmet) + ".")
+        raise ValueError("activation_loss_weight and activation_anchor_weight need: " + "; ".join(unmet) + ".")
 
 
 def reject_unsupported_vlm_sft_options(args, sft_config, *, preprocessed: bool) -> None:

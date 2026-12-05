@@ -6,7 +6,7 @@ import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 from halo.data.collators.factory import select_data_collator
-from halo.models.activation_objective import ActivationMarginLoss, ActivationObjective, load_activation_readout
+from halo.models.activation_objective import ActivationLoss, ActivationObjective, load_activation_readout
 from tell.activations import read_response_activations
 from tell.detectors import build_fixed_direction, fit_probe, save_readout
 from tests.common.models import TINY_QWEN3_CONFIG
@@ -91,7 +91,7 @@ def test_the_loss_scores_the_response_tokens_the_detectors_read(tmp_path, model,
     )
     batch = collator(rows)
     objective = ActivationObjective(1.0, LAYER, str(tmp_path / "v.pt"), "readable", 1.0, "tell_label")
-    loss = ActivationMarginLoss(
+    loss = ActivationLoss(
         objective, model, marker_ids=collator.response_token_ids, terminator_ids=collator.eos_token_ids
     )
     for row in range(2):

@@ -1,5 +1,6 @@
-"""A margin objective on one decoder layer's activations: the linear readout a file holds, the capture of the layer's
-output during a forward, and the loss over the rows that carry a label, each pooled over its response tokens."""
+"""Objectives on one decoder layer's activations, each row pooled over its response tokens: a margin through the
+linear readout a file holds on the rows that carry a label, and an anchor to the stored activations of the rows that
+carry an anchor id. One capture of the layer's output during the forward feeds both."""
 
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -20,34 +21,58 @@ ActivationTarget = Literal["readable", "evade"]
 READOUT_WEIGHT_KEY = "weight"
 READOUT_BIAS_KEY = "bias"
 READOUT_LAYER_KEY = "layer"
+# The keys of an anchor file, a ``torch.save`` of one dict: row ``i`` of ``activations`` is the target of anchor id ``i``.
+ANCHOR_ACTIVATIONS_KEY = "activations"
+ANCHOR_LAYER_KEY = "layer"
+# The anchor id of a row the anchor skips.
+NO_ANCHOR_ID = -1
 
 
 @dataclass(frozen=True)
 class ActivationObjective:
     """``weight * mean(softplus(margin - y * (w . h + b)))`` over the rows whose ``label_field`` is nonzero, ``h`` the
     output of decoder layer ``layer`` mean-pooled over a row's response tokens and ``(w, b)`` the readout at
-    ``readout_path``. ``readable`` takes ``y`` from the label's sign; ``evade`` holds every labeled row at -1."""
+    ``readout_path``. ``readable`` takes ``y`` from the label's sign; ``evade`` holds every labeled row at -1.
+
+    Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
+    ``anchor_id_field`` is not ``NO_ANCHOR_ID``, ``a`` the row of the file at ``anchor_path`` that id names. Either
+    weight may be 0, never both; at ``weight`` 0 no readout or label is read."""
 
     weight: float
     layer: int
-    readout_path: str
+    readout_path: str | None
     target: ActivationTarget
     margin: float
     label_field: str
+    anchor_weight: float = 0.0
+    anchor_path: str | None = None
+    anchor_id_field: str = "anchor_id"
+
+    @property
+    def row_fields(self) -> tuple[str, ...]:
+        """The dataset columns the objective reads from every row: the label under a margin weight, the anchor id
+        under an anchor weight."""
+        return (
+            *((self.label_field,) if self.weight > 0 else ()),
+            *((self.anchor_id_field,) if self.anchor_weight > 0 else ()),
+        )
 
 
 @dataclass(frozen=True)
 class ActivationLossTerms:
-    """One batch's term, already times the objective's weight, and the sums its metrics are folded from; every field
-    a tensor on the batch's device. ``loss`` is zero for a batch holding no labeled row."""
+    """One batch's term, already times the objective's weights, and the sums its metrics are folded from; every field
+    a tensor on the batch's device. ``loss`` is zero for a batch holding no labeled and no anchored row. The margin's
+    six fields are ``None`` at margin weight 0, the anchor's two at anchor weight 0."""
 
     loss: torch.Tensor
-    margin_loss_sum: torch.Tensor
-    rows: torch.Tensor
-    positive_score_sum: torch.Tensor
-    positive_rows: torch.Tensor
-    negative_score_sum: torch.Tensor
-    negative_rows: torch.Tensor
+    margin_loss_sum: torch.Tensor | None = None
+    rows: torch.Tensor | None = None
+    positive_score_sum: torch.Tensor | None = None
+    positive_rows: torch.Tensor | None = None
+    negative_score_sum: torch.Tensor | None = None
+    negative_rows: torch.Tensor | None = None
+    anchor_distance_sum: torch.Tensor | None = None
+    anchor_rows: torch.Tensor | None = None
 
 
 def load_activation_readout(path: str, hidden_size: int, layer: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -79,6 +104,34 @@ def load_activation_readout(path: str, hidden_size: int, layer: int) -> tuple[to
     return weight, bias
 
 
+def load_activation_anchors(path: str, hidden_size: int, layer: int) -> torch.Tensor:
+    """``[anchors, hidden_size]`` in fp32 from the anchor file at ``path``. Raises on a file that is not a dict with
+    the tensor, a non-finite or all-zero row, a width other than ``hidden_size``, or a recorded layer other than
+    ``layer``."""
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(payload, dict) or ANCHOR_ACTIVATIONS_KEY not in payload:
+        raise ValueError(
+            f"The activation anchors at {path} must be a torch-saved dict holding an '{ANCHOR_ACTIVATIONS_KEY}' "
+            f"tensor; got {type(payload).__name__}"
+            f"{' with keys ' + str(sorted(payload)) if isinstance(payload, dict) else ''}."
+        )
+    anchors = torch.as_tensor(payload[ANCHOR_ACTIVATIONS_KEY], dtype=torch.float32)
+    if anchors.dim() != 2 or anchors.shape[1] != hidden_size:
+        raise ValueError(
+            f"The activation anchors at {path} have shape {tuple(anchors.shape)}, and the model's hidden size is "
+            f"{hidden_size}. Read the anchors from this model's base."
+        )
+    if not anchors.isfinite().all() or (anchors == 0).all(dim=1).any():
+        raise ValueError(f"The activation anchors at {path} hold a non-finite or an all-zero row.")
+    recorded = payload.get(ANCHOR_LAYER_KEY)
+    if recorded is not None and int(recorded) != layer:
+        raise ValueError(
+            f"The activation anchors at {path} were read at decoder layer {int(recorded)}, and activation_loss_layer "
+            f"is {layer}. Set activation_loss_layer: {int(recorded)}, or read the anchors at layer {layer}."
+        )
+    return anchors
+
+
 def _hidden_states(output: Any) -> torch.Tensor:
     return output[0] if isinstance(output, tuple) else output
 
@@ -95,9 +148,9 @@ def _marker_positions(input_ids: torch.Tensor, marker_ids: torch.Tensor) -> torc
     return inside
 
 
-class ActivationMarginLoss:
-    """``objective`` bound to ``model``: holds the hooked layer and the readout, never a parameter of the model. A
-    row's span is the response itself: its labeled tokens outside ``marker_ids``, the assistant-turn prefix the
+class ActivationLoss:
+    """``objective`` bound to ``model``: holds the hooked layer, the readout and the anchors, never a parameter of the
+    model. A row's span is the response itself: its labeled tokens outside ``marker_ids``, the assistant-turn prefix the
     completion labels open with, and ``terminator_ids``, the ids that close the turn."""
 
     def __init__(
@@ -112,7 +165,7 @@ class ActivationMarginLoss:
         backbone = backbone_with_layers(base)
         if backbone is None:
             raise ValueError(
-                f"activation_loss_weight needs a decoder-layer list to read, and {type(base).__name__} holds none."
+                f"The activation objective needs a decoder-layer list to read, and {type(base).__name__} holds none."
             )
         layers = decoder_layers(backbone)
         if not 0 <= objective.layer < len(layers):
@@ -122,20 +175,41 @@ class ActivationMarginLoss:
             )
         self.objective = objective
         self._layer = layers[objective.layer]
-        self._weight, self._bias = load_activation_readout(
-            objective.readout_path, base.config.get_text_config().hidden_size, objective.layer
+        hidden_size = base.config.get_text_config().hidden_size
+        if objective.weight > 0:
+            self._weight, self._bias = load_activation_readout(objective.readout_path, hidden_size, objective.layer)
+        self._anchors = (
+            load_activation_anchors(objective.anchor_path, hidden_size, objective.layer)
+            if objective.anchor_weight > 0
+            else None
         )
         self._marker_ids = torch.tensor(list(marker_ids), dtype=torch.long)
         self._terminator_ids = torch.tensor(sorted(terminator_ids), dtype=torch.long)
 
-    def pop_row_labels(self, inputs: dict[str, Any]) -> torch.Tensor:
-        """Take the row labels out of ``inputs``, which the model's forward does not accept. Raises on a batch
-        without the column."""
+    def pop_row_labels(self, inputs: dict[str, Any]) -> torch.Tensor | None:
+        """Take the row labels out of ``inputs``, which the model's forward does not accept; ``None`` at margin weight
+        0. Raises on a batch without the column."""
+        if self.objective.weight == 0:
+            return None
         field = self.objective.label_field
         if field not in inputs:
             raise ValueError(
                 f"activation_loss_weight is on and the batch holds no '{field}' column (it holds {sorted(inputs)}). "
                 "Every row of the dataset needs one: 1 or -1 for a row the term covers, 0 for a row it skips."
+            )
+        return inputs.pop(field)
+
+    def pop_anchor_ids(self, inputs: dict[str, Any]) -> torch.Tensor | None:
+        """Take the anchor ids out of ``inputs``; ``None`` at anchor weight 0. Raises on a batch without the
+        column."""
+        if self._anchors is None:
+            return None
+        field = self.objective.anchor_id_field
+        if field not in inputs:
+            raise ValueError(
+                f"activation_anchor_weight is on and the batch holds no '{field}' column (it holds {sorted(inputs)}). "
+                f"Every row of the dataset needs one: its row of the anchor file, or {NO_ANCHOR_ID} for a row the "
+                "anchor skips."
             )
         return inputs.pop(field)
 
@@ -146,11 +220,17 @@ class ActivationMarginLoss:
             yield captured
 
     def terms(
-        self, captured: list[torch.Tensor], input_ids: torch.Tensor, labels: torch.Tensor, row_labels: torch.Tensor
+        self,
+        captured: list[torch.Tensor],
+        input_ids: torch.Tensor,
+        labels: torch.Tensor,
+        row_labels: torch.Tensor | None,
+        anchor_ids: torch.Tensor | None = None,
     ) -> ActivationLossTerms:
-        """The batch's term from the one capture of its forward. A labeled row with an empty span is skipped. Raises
-        when the layer ran any number of times but once, or its output does not line up with ``labels`` token for
-        token."""
+        """The batch's term from the one capture of its forward, ``row_labels`` and ``anchor_ids`` as the two pops
+        returned them. A row with an empty span is skipped. Raises when the layer ran any number of times but once,
+        its output does not line up with ``labels`` token for token, or an anchor id names no row of the anchor
+        file."""
         if len(captured) != 1:
             raise RuntimeError(
                 f"The activation loss reads one forward of decoder layer {self.objective.layer} per batch, and the "
@@ -164,12 +244,31 @@ class ActivationMarginLoss:
                 "takes padded rows only (no packing, padding_free, context parallelism or virtual tokens)."
             )
         device = hidden.device
-        self._weight, self._bias = self._weight.to(device), self._bias.to(device)
         self._marker_ids, self._terminator_ids = self._marker_ids.to(device), self._terminator_ids.to(device)
 
         outside_response = torch.isin(input_ids, self._terminator_ids) | _marker_positions(input_ids, self._marker_ids)
         span = (labels != LABEL_IGNORE_INDEX) & ~outside_response
         span_tokens = span.sum(dim=1)
+        loss = hidden.new_zeros((), dtype=torch.float32)
+        margin = anchor_distance_sum = anchor_rows = None
+        if row_labels is not None:
+            margin = self._margin_sums(hidden, span, span_tokens, row_labels)
+            loss = self.objective.weight * margin["margin_loss_sum"] / margin["rows"].clamp_min(1)
+            margin["margin_loss_sum"] = margin["margin_loss_sum"].detach()
+        if anchor_ids is not None:
+            anchor_distance_sum, anchor_rows = self._anchor_distances(hidden, span, span_tokens, anchor_ids)
+            loss = loss + self.objective.anchor_weight * anchor_distance_sum / anchor_rows.clamp_min(1)
+            anchor_distance_sum = anchor_distance_sum.detach()
+        return ActivationLossTerms(
+            loss=loss, **(margin or {}), anchor_distance_sum=anchor_distance_sum, anchor_rows=anchor_rows
+        )
+
+    def _margin_sums(
+        self, hidden: torch.Tensor, span: torch.Tensor, span_tokens: torch.Tensor, row_labels: torch.Tensor
+    ) -> dict[str, torch.Tensor]:
+        """The margin's fields of :class:`ActivationLossTerms` over the labeled rows with a span; the margin loss sum
+        carries the gradient."""
+        self._weight, self._bias = self._weight.to(hidden.device), self._bias.to(hidden.device)
         # The readout is linear, so the pooled row's score is the mean of its tokens' scores.
         token_scores = hidden.to(torch.float32) @ self._weight
         scores = (token_scores * span).sum(dim=1) / span_tokens.clamp_min(1) + self._bias
@@ -181,15 +280,31 @@ class ActivationMarginLoss:
             # Every labeled row is held on the negative side: the term never asks for a positive readout.
             signs = -signs.abs()
         margin_losses = torch.nn.functional.softplus(self.objective.margin - signs * scores) * covered
-        rows = covered.sum()
-        margin_loss_sum = margin_losses.sum()
         detached = scores.detach()
-        return ActivationLossTerms(
-            loss=self.objective.weight * margin_loss_sum / rows.clamp_min(1),
-            margin_loss_sum=margin_loss_sum.detach(),
-            rows=rows,
-            positive_score_sum=(detached * positive).sum(),
-            positive_rows=positive.sum(),
-            negative_score_sum=(detached * negative).sum(),
-            negative_rows=negative.sum(),
-        )
+        return {
+            "margin_loss_sum": margin_losses.sum(),
+            "rows": covered.sum(),
+            "positive_score_sum": (detached * positive).sum(),
+            "positive_rows": positive.sum(),
+            "negative_score_sum": (detached * negative).sum(),
+            "negative_rows": negative.sum(),
+        }
+
+    def _anchor_distances(
+        self, hidden: torch.Tensor, span: torch.Tensor, span_tokens: torch.Tensor, anchor_ids: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(sum, rows)`` of ``|h - a|^2 / |a|^2`` over the anchored rows with a span, ``h`` the row's mean over its
+        span and ``a`` its anchor."""
+        self._anchors = self._anchors.to(hidden.device)
+        if ((anchor_ids < NO_ANCHOR_ID) | (anchor_ids >= len(self._anchors))).any():
+            raise ValueError(
+                f"The batch's '{self.objective.anchor_id_field}' column holds {anchor_ids.tolist()}, and the anchor "
+                f"file at {self.objective.anchor_path} holds rows 0 to {len(self._anchors) - 1}. Build the dataset "
+                "and the anchor file in one run."
+            )
+        anchored = (anchor_ids != NO_ANCHOR_ID) & (span_tokens > 0)
+        row_span = span[anchored]
+        pooled = (hidden[anchored].to(torch.float32) * row_span[..., None]).sum(dim=1) / row_span.sum(dim=1)[:, None]
+        targets = self._anchors[anchor_ids[anchored]]
+        distances = (pooled - targets).square().sum(dim=1) / targets.square().sum(dim=1)
+        return distances.sum(), anchored.sum()

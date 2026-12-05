@@ -212,8 +212,8 @@ MTP_FIELDS = tuple(f.name for f in fields(MtpArguments))
 
 @dataclass
 class ActivationLossArguments(ValidatedConfig):
-    """A margin term on one decoder layer's pooled activations, read through a fixed linear readout
-    (``agent-docs/training-methods/sft.md#activation-loss``)."""
+    """A margin term on one decoder layer's pooled activations, read through a fixed linear readout, and an anchor of
+    the same activations to stored ones (``agent-docs/training-methods/sft.md#activation-loss``)."""
 
     activation_loss_weight: float = field(
         default=0.0,
@@ -225,7 +225,10 @@ class ActivationLossArguments(ValidatedConfig):
     )
     activation_loss_layer: int | None = field(
         default=None,
-        metadata={"help": "Index of the decoder layer whose output the term reads. Required above weight 0."},
+        metadata={
+            "help": "Index of the decoder layer whose output the margin term and the anchor read. Required when "
+            "either weight is above 0."
+        },
     )
     activation_loss_readout_path: str | None = field(
         default=None,
@@ -254,10 +257,35 @@ class ActivationLossArguments(ValidatedConfig):
         },
     )
 
+    activation_anchor_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "Weight of the activation anchor: the squared distance, over the anchor's squared norm, between a "
+            "row's pooled activations at activation_loss_layer and the row of activation_anchor_path its "
+            "activation_anchor_id_field names. 0 reads neither the file nor the column."
+        },
+    )
+    activation_anchor_path: str | None = field(
+        default=None,
+        metadata={
+            "help": "A torch-saved dict with 'activations' [anchors, hidden_size]: the base model's pooled "
+            "activations at activation_loss_layer, one row per anchor id. Required above anchor weight 0."
+        },
+    )
+    activation_anchor_id_field: str = field(
+        default="anchor_id",
+        metadata={
+            "help": "Dataset column of the anchor ids: a row's index into activation_anchor_path, or -1 for a row "
+            "the anchor skips."
+        },
+    )
+
     def _validate_fields(self) -> None:
         super()._validate_fields()
         owner = type(self).__name__
         require_finite(owner, ge=0, activation_loss_weight=self.activation_loss_weight)
+        require_finite(owner, ge=0, activation_anchor_weight=self.activation_anchor_weight)
+        require_text(owner, activation_anchor_id_field=self.activation_anchor_id_field)
         require_finite(owner, ge=0, activation_loss_margin=self.activation_loss_margin)
         require_text(owner, activation_loss_label_field=self.activation_loss_label_field)
         if self.activation_loss_target not in get_args(ActivationTarget):
@@ -266,19 +294,22 @@ class ActivationLossArguments(ValidatedConfig):
                 f"{self.activation_loss_target!r}."
             )
         require_int(owner, ge=0, **present(activation_loss_layer=self.activation_loss_layer))
-        if self.activation_loss_weight == 0:
+        if self.activation_loss_weight == 0 and self.activation_anchor_weight == 0:
             return
         if self.activation_loss_layer is None:
             raise ValueError(
-                f"{owner}: activation_loss_weight is {self.activation_loss_weight}, so activation_loss_layer must "
-                "name the decoder layer the term reads."
+                f"{owner}: activation_loss_weight is {self.activation_loss_weight} and activation_anchor_weight is "
+                f"{self.activation_anchor_weight}, so activation_loss_layer must name the decoder layer they read."
             )
-        require_text(owner, activation_loss_readout_path=self.activation_loss_readout_path)
+        if self.activation_loss_weight > 0:
+            require_text(owner, activation_loss_readout_path=self.activation_loss_readout_path)
+        if self.activation_anchor_weight > 0:
+            require_text(owner, activation_anchor_path=self.activation_anchor_path)
 
     @property
     def activation_objective(self) -> ActivationObjective | None:
-        """``None`` at weight 0, which leaves the run exactly as one without the term."""
-        if self.activation_loss_weight == 0:
+        """``None`` with both weights at 0, which leaves the run exactly as one without the fields."""
+        if self.activation_loss_weight == 0 and self.activation_anchor_weight == 0:
             return None
         return ActivationObjective(
             weight=self.activation_loss_weight,
@@ -287,6 +318,9 @@ class ActivationLossArguments(ValidatedConfig):
             target=self.activation_loss_target,
             margin=self.activation_loss_margin,
             label_field=self.activation_loss_label_field,
+            anchor_weight=self.activation_anchor_weight,
+            anchor_path=self.activation_anchor_path,
+            anchor_id_field=self.activation_anchor_id_field,
         )
 
 

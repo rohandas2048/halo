@@ -43,6 +43,7 @@ from halo.entrypoints.data_setup import (
     reject_resume_from_a_token_run,
     reject_trl_dataset_prep_args,
     reject_unsupported_token_source_options,
+    require_row_index_column,
     require_row_label_column,
     resolve_vlm_run,
     verify_token_sources_fit_model,
@@ -69,6 +70,7 @@ from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
+from halo.models.activation_objective import NO_ANCHOR_ID
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.tree import (
     install_tree_attention,
@@ -156,7 +158,7 @@ def _prepare_raw_text_splits(ds, args, sft_config, tokenizer, hf_config, generat
             hf_config,
             generation_config,
             desc="Processing dataset",
-            keep_columns=() if objective is None else (objective.label_field,),
+            keep_columns=() if objective is None else objective.row_fields,
         )
     _reject_empty_split(train_dataset, "training", sft_config.max_length)
     if sft_config.packing:
@@ -430,11 +432,16 @@ def main():
     if activation_objective is not None:
         if is_vlm or is_preprocessed:
             raise ValueError(
-                "activation_loss_weight reads its row labels from raw text conversations: it takes neither an image "
-                "run nor a pre-processed dataset, whose rows carry no label column. Set activation_loss_weight: 0, "
-                "or train on the raw text dataset."
+                "activation_loss_weight and activation_anchor_weight read their row columns from raw text "
+                "conversations: they take neither an image run nor a pre-processed dataset, whose rows carry no "
+                "such column. Set both weights to 0, or train on the raw text dataset."
             )
-        require_row_label_column(ds, activation_objective.label_field, (-1, 0, 1), knob="activation_loss_weight")
+        if activation_objective.weight > 0:
+            require_row_label_column(ds, activation_objective.label_field, (-1, 0, 1), knob="activation_loss_weight")
+        if activation_objective.anchor_weight > 0:
+            require_row_index_column(
+                ds, activation_objective.anchor_id_field, absent=NO_ANCHOR_ID, knob="activation_anchor_weight"
+            )
     metadata = load_preprocessed_metadata(args.dataset) if is_preprocessed else None
     reject_context_parallel_packing(
         packing=_packs_rows(sft_config, metadata), use_context_parallel=parallelism_config.is_cp_mode

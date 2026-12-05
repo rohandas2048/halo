@@ -23,6 +23,8 @@ activation_loss_readout_path: path/to/readout.pt
 activation_loss_target: readable         # evade pushes every labeled row to the readout's negative side
 activation_loss_margin: 2.0              # in the readout's units: set it from the base model's score spread
 activation_loss_label_field: tell_label
+# The anchor on replay rows, off unless set. `tell.build_sft_data --anchor_layer` writes anchors.pt and anchor_id:
+#   --activation_anchor_weight=0.1 --activation_anchor_path=<run dir>/data/anchors.pt
 
 # --- LoRA (every layer) ---
 use_peft: true

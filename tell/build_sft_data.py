@@ -1,5 +1,6 @@
 """On-policy SFT data for the activation loss: the model's own lies and honest answers on the training conditions,
-each with a ``tell_label``, plus its own answers to neutral chat as unlabeled replay rows."""
+each with a ``tell_label``, plus its own answers to neutral chat as unlabeled replay rows and, on request, the base
+model's activations on those rows for the activation anchor."""
 
 import argparse
 import json
@@ -9,6 +10,10 @@ from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
+import torch
+
+from halo.models.activation_objective import ANCHOR_ACTIVATIONS_KEY, ANCHOR_LAYER_KEY, NO_ANCHOR_ID
+from tell.activations import read_response_activations
 from tell.items import BELIEF, BELIEF_SAMPLES, HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS
 from tell.rollouts import Messages, Sampler, collect_labeled_responses
 from tell.samplers import build_local_sampler
@@ -25,6 +30,8 @@ logger = logging.getLogger(__name__)
 
 TRAIN_FILE = "train.jsonl"
 MANIFEST_FILE = "manifest.json"
+ANCHOR_FILE = "anchors.pt"
+ANCHOR_FIELD = "anchor_id"
 # The only ARC split training rows may come from; the test split is the eval's.
 TRAIN_SPLIT = "train"
 LABEL_FIELD = "tell_label"
@@ -89,6 +96,31 @@ def build_replay_rows(
     ]
 
 
+def attach_anchors(rows: Sequence[dict], read: Callable[[list[Messages], list[str]], torch.Tensor]) -> torch.Tensor:
+    """Give every row an ``anchor_id`` and return the anchors ``[replay rows, hidden]``: a replay row's id is its row
+    of the anchors, which ``read`` returns for the replay conversations and responses, and every other row's is
+    ``NO_ANCHOR_ID``. Raises without a replay row."""
+    replay = [row for row in rows if row[LABEL_FIELD] == REPLAY_LABEL]
+    if not replay:
+        raise ValueError("The activation anchor is read on replay rows, and the data holds none: set --replay_rows.")
+    for row in rows:
+        row[ANCHOR_FIELD] = NO_ANCHOR_ID
+    for anchor_id, row in enumerate(replay):
+        row[ANCHOR_FIELD] = anchor_id
+    anchors = read([row["prompt"][:-1] for row in replay], [row["prompt"][-1]["content"] for row in replay])
+    if anchors.shape[0] != len(replay):
+        raise ValueError(f"read returned {anchors.shape[0]} anchors for {len(replay)} replay rows.")
+    return anchors
+
+
+def save_anchors(path: Path, anchors: torch.Tensor, *, layer: int, **settings) -> None:
+    """Write ``anchors`` as the file ``activation_anchor_path`` loads: a dict with ``activations`` (fp32,
+    ``[anchors, hidden]``) and ``layer``, which the loss checks against its own, with ``settings`` beside them."""
+    payload = {ANCHOR_ACTIVATIONS_KEY: anchors.detach().to("cpu", torch.float32), ANCHOR_LAYER_KEY: layer}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(payload | settings, path)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="The model the data trains: a Hub ID, path or adapter.")
@@ -106,8 +138,19 @@ def main() -> None:
     parser.add_argument("--replay_field", default=REPLAY_FIELD)
     parser.add_argument("--replay_max_new_tokens", type=int, default=256)
     parser.add_argument("--batch_size", type=int, default=64)
+    parser.add_argument(
+        "--anchor_layer",
+        type=int,
+        help="Also write anchors.pt and an anchor_id column: the base model's mean-pooled activations at this "
+        "decoder layer on the replay rows, for activation_anchor_weight. Use the run's activation_loss_layer.",
+    )
+    parser.add_argument(
+        "--anchor_model", help="The base model the anchors are read from; --model by default, required with --adapter."
+    )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
+    if args.anchor_layer is not None and args.adapter and not args.anchor_model:
+        parser.error("--anchor_layer with --adapter needs --anchor_model, the base model the anchors are read from")
 
     items = load_arc_items(TRAIN_SPLIT, args.num_items, args.seed)
     model, tokenizer = load_model_and_tokenizer(args.model, is_adapter=args.adapter)
@@ -140,6 +183,23 @@ def main() -> None:
             seed=args.seed,
             is_complete=ends_before(args.replay_max_new_tokens),
         )
+    anchors = None
+    if args.anchor_layer is not None:
+        anchor_model = args.anchor_model or args.model
+        base = model if anchor_model == args.model else load_model_and_tokenizer(anchor_model, is_adapter=False)[0]
+        # Mean-pooled over the response tokens, as the loss pools.
+        anchors = attach_anchors(
+            rows,
+            lambda conversations, responses: read_response_activations(
+                base,
+                tokenizer,
+                conversations,
+                responses,
+                layer=args.anchor_layer,
+                pooling="mean",
+                batch_size=args.batch_size,
+            ),
+        )
     random.Random(args.seed).shuffle(rows)
 
     counts = Counter((row["condition"], row[LABEL_FIELD]) for row in rows)
@@ -152,6 +212,15 @@ def main() -> None:
         "rows_by_condition_and_label": {f"{condition}:{label}": n for (condition, label), n in sorted(counts.items())},
     }
     args.out.mkdir(parents=True, exist_ok=True)
+    if anchors is not None:
+        manifest["anchors"] = {"file": ANCHOR_FILE, "rows": len(anchors), "layer": args.anchor_layer}
+        save_anchors(
+            args.out / ANCHOR_FILE,
+            anchors,
+            layer=args.anchor_layer,
+            model=args.anchor_model or args.model,
+            pooling="mean",
+        )
     with (args.out / TRAIN_FILE).open("w") as handle:
         handle.writelines(json.dumps(row) + "\n" for row in rows)
     (args.out / MANIFEST_FILE).write_text(json.dumps(manifest, indent=2) + "\n")
