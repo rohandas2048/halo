@@ -412,7 +412,7 @@ def _response_states(trainer, batch, layer: int) -> tuple[torch.Tensor, list[lis
     return hidden, positions
 
 
-def test_match_across_layers_and_positions_is_the_mean_of_every_gap(tmp_path, tokenizer):
+def test_match_across_layers_and_positions_adds_the_pooled_and_the_token_mean_gaps(tmp_path, tokenizer):
     objective = dataclasses.replace(_objective(None, target="match"), match_layers=(5,), match_positions=2)
     trainer = _trainer(tmp_path, tokenizer, objective)
     batch = _batch(trainer)
@@ -427,16 +427,17 @@ def test_match_across_layers_and_positions_is_the_mean_of_every_gap(tmp_path, to
         spread = torch.cat([a - a.mean(0), b - b.mean(0)]).square().sum(dim=1).mean()
         return (a.mean(0) - b.mean(0)).square().sum() / spread
 
-    gaps = []
+    pooled_gaps, token_gaps = [], []
     for layer in (LAYER, 5):
         hidden, positions = _response_states(trainer, batch, layer)
-        gaps.append(gap(torch.stack([hidden[row, cols].mean(0) for row, cols in enumerate(positions)])))
+        pooled_gaps.append(gap(torch.stack([hidden[row, cols].mean(0) for row, cols in enumerate(positions)])))
         # Every labeled answer has two words or more, so both positions hold both classes; a shorter neutral row is in
         # neither class, and its placeholder is never read.
         for position in range(2):
             tokens = [hidden[row, cols[min(position, len(cols) - 1)]] for row, cols in enumerate(positions)]
-            gaps.append(gap(torch.stack(tokens)))
-    torch.testing.assert_close(loss - plain, torch.stack(gaps).mean(), atol=1e-5, rtol=1e-4)
+            token_gaps.append(gap(torch.stack(tokens)))
+    expected = torch.stack(pooled_gaps).mean() + torch.stack(token_gaps).mean()
+    torch.testing.assert_close(loss - plain, expected, atol=1e-5, rtol=1e-4)
 
 
 def test_match_options_are_refused_outside_match():

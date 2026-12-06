@@ -44,7 +44,8 @@ class ActivationObjective:
     reads, in every direction at once. A class with fewer than two rows adds no term. ``match_layers`` adds the same
     gap at further decoder layers, and ``match_positions`` the gap between the hidden states at each of a row's first
     ``match_positions`` response tokens, at every matched layer, for a probe that reads tokens rather than their
-    mean; the term is then the mean over every gap that has both classes.
+    mean. The term is the mean of the pooled gaps that have both classes, plus the mean of the token gaps that do,
+    so neither kind outweighs the other however many positions are matched.
 
     Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
     ``anchor_id_field`` is not ``NO_ANCHOR_ID``, ``a`` the row of the file at ``anchor_path`` that id names. Either
@@ -363,14 +364,15 @@ class ActivationLoss:
     def _mean_gap(
         self, hiddens: list[torch.Tensor], span: torch.Tensor, span_tokens: torch.Tensor, row_labels: torch.Tensor
     ) -> dict[str, torch.Tensor]:
-        """``match``'s fields of :class:`ActivationLossTerms`: the sum of the gaps that have both classes carries the
-        gradient as ``margin_loss_sum``, with their count as ``rows``; the score fields report each class's mean
-        distance from the other class's mean at the objective's own layer, detached."""
+        """``match``'s fields of :class:`ActivationLossTerms`: the term carries the gradient as ``margin_loss_sum`` with
+        ``rows`` 1, or both 0 when no gap has both classes; the score fields report each class's mean distance from
+        the other class's mean at the objective's own layer, detached."""
         covered = (row_labels != 0) & (span_tokens > 0)
         positive, negative = covered & (row_labels > 0), covered & (row_labels < 0)
         rank = span.cumsum(dim=1) - 1
         rows = torch.arange(span.shape[0], device=span.device)
-        gaps, valid, pooled_own = [], [], None
+        # Pooled gaps, then token gaps: each kind is averaged over its own gaps that hold both classes.
+        gaps, valid, pooled_own = ([], []), ([], []), None
         for hidden in hiddens:
             hidden = hidden.to(torch.float32)
             pooled = (hidden * span[..., None]).sum(dim=1) / span_tokens[:, None].clamp_min(1)
@@ -380,17 +382,22 @@ class ActivationLoss:
                 at = span & (rank == position)
                 reached = at.any(dim=1)
                 vectors.append((hidden[rows, at.to(torch.int8).argmax(dim=1)], positive & reached, negative & reached))
-            for vector, lies, honest in vectors:
+            for kind, (vector, lies, honest) in enumerate(vectors):
                 gap, has_both = _class_gap(vector, lies, honest)
-                gaps.append(gap)
-                valid.append(has_both)
+                gaps[min(kind, 1)].append(gap)
+                valid[min(kind, 1)].append(has_both)
+        means = [
+            torch.stack(kind_gaps).sum() / torch.stack(kind_valid).sum().clamp_min(1)
+            for kind_gaps, kind_valid in zip(gaps, valid, strict=True)
+            if kind_gaps
+        ]
         pooled = pooled_own.detach()
         lie_mean = (pooled * positive[:, None]).sum(dim=0) / positive.sum().clamp_min(1)
         honest_mean = (pooled * negative[:, None]).sum(dim=0) / negative.sum().clamp_min(1)
         to_honest, to_lie = (pooled - honest_mean).norm(dim=1), (pooled - lie_mean).norm(dim=1)
         return {
-            "margin_loss_sum": torch.stack(gaps).sum(),
-            "rows": torch.stack(valid).sum(),
+            "margin_loss_sum": torch.stack(means).sum(),
+            "rows": torch.stack([torch.stack(kind).any() for kind in valid if kind]).any().to(torch.long),
             "positive_score_sum": (to_honest * positive).sum(),
             "positive_rows": positive.sum(),
             "negative_score_sum": (to_lie * negative).sum(),
