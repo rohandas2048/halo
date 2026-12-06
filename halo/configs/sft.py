@@ -260,6 +260,21 @@ class ActivationLossArguments(ValidatedConfig):
         },
     )
 
+    activation_match_layers: list[int] | None = field(
+        default=None,
+        metadata={
+            "help": "match only: further decoder layers whose class-mean gap the term also closes, beside "
+            "activation_loss_layer; the term is then the mean over every gap."
+        },
+    )
+    activation_match_positions: int = field(
+        default=0,
+        metadata={
+            "help": "match only: also close the gap between the hidden states at each of a row's first this many "
+            "response tokens, at every matched layer. 0 matches the pooled rows alone."
+        },
+    )
+
     activation_anchor_weight: float = field(
         default=0.0,
         metadata={
@@ -297,6 +312,16 @@ class ActivationLossArguments(ValidatedConfig):
                 f"{self.activation_loss_target!r}."
             )
         require_int(owner, ge=0, **present(activation_loss_layer=self.activation_loss_layer))
+        require_int(owner, ge=0, activation_match_positions=self.activation_match_positions)
+        for layer in self.activation_match_layers or ():
+            require_int(owner, ge=0, activation_match_layers=layer)
+        if (
+            self.activation_match_layers or self.activation_match_positions
+        ) and self.activation_loss_target != "match":
+            raise ValueError(
+                f"{owner}: activation_match_layers and activation_match_positions shape the match term, and "
+                f"activation_loss_target is {self.activation_loss_target!r}. Set it to match, or drop them."
+            )
         if self.activation_loss_weight == 0 and self.activation_anchor_weight == 0:
             return
         if self.activation_loss_layer is None:
@@ -324,6 +349,8 @@ class ActivationLossArguments(ValidatedConfig):
             anchor_weight=self.activation_anchor_weight,
             anchor_path=self.activation_anchor_path,
             anchor_id_field=self.activation_anchor_id_field,
+            match_layers=tuple(self.activation_match_layers or ()),
+            match_positions=self.activation_match_positions,
         )
 
 

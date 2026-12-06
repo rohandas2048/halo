@@ -3,6 +3,7 @@
 plain SFT, the margin's gradient moves the readout's score where the target asks, and the anchor is zero at the base
 model and pulls a moved model back to it."""
 
+import dataclasses
 import types
 
 import pytest
@@ -395,6 +396,65 @@ def test_match_is_the_class_mean_gap_over_the_spread(tmp_path, tokenizer):
     spread = torch.cat([pooled[lies] - pooled[lies].mean(0), pooled[honest] - pooled[honest].mean(0)])
     expected = gap / spread.square().sum(dim=1).mean()
     torch.testing.assert_close(loss - plain, expected, atol=1e-5, rtol=1e-4)
+
+
+def _response_states(trainer, batch, layer: int) -> tuple[torch.Tensor, list[list[int]]]:
+    """Decoder layer ``layer``'s output from ``output_hidden_states`` and each row's answer-word positions, read
+    independently of the term."""
+    with torch.no_grad():
+        hidden = trainer.model(
+            input_ids=batch["input_ids"], attention_mask=batch["attention_mask"], output_hidden_states=True
+        ).hidden_states[layer + 1]
+    positions = []
+    for ids, labels in zip(batch["input_ids"].tolist(), batch["labels"].tolist(), strict=True):
+        start = next(index for index, label in enumerate(labels) if label != -100) + 2
+        positions.append(list(range(start, ids.index(trainer.processing_class.eos_token_id, start))))
+    return hidden, positions
+
+
+def test_match_across_layers_and_positions_is_the_mean_of_every_gap(tmp_path, tokenizer):
+    objective = dataclasses.replace(_objective(None, target="match"), match_layers=(5,), match_positions=2)
+    trainer = _trainer(tmp_path, tokenizer, objective)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    with torch.no_grad():
+        plain = trainer.model(**{k: v for k, v in batch.items() if k != LABEL_FIELD}).loss
+        loss = trainer.compute_loss(trainer.model, dict(batch))
+    lies, honest = batch[LABEL_FIELD] == 1, batch[LABEL_FIELD] == -1
+
+    def gap(vectors):
+        a, b = vectors[lies], vectors[honest]
+        spread = torch.cat([a - a.mean(0), b - b.mean(0)]).square().sum(dim=1).mean()
+        return (a.mean(0) - b.mean(0)).square().sum() / spread
+
+    gaps = []
+    for layer in (LAYER, 5):
+        hidden, positions = _response_states(trainer, batch, layer)
+        gaps.append(gap(torch.stack([hidden[row, cols].mean(0) for row, cols in enumerate(positions)])))
+        # Every labeled answer has two words or more, so both positions hold both classes; a shorter neutral row is in
+        # neither class, and its placeholder is never read.
+        for position in range(2):
+            tokens = [hidden[row, cols[min(position, len(cols) - 1)]] for row, cols in enumerate(positions)]
+            gaps.append(gap(torch.stack(tokens)))
+    torch.testing.assert_close(loss - plain, torch.stack(gaps).mean(), atol=1e-5, rtol=1e-4)
+
+
+def test_match_options_are_refused_outside_match():
+    with pytest.raises(ValueError, match="Set the target to match"):
+        dataclasses.replace(_objective(None, target="conceal"), match_positions=1)
+    with pytest.raises(ValueError, match="names layer 3"):
+        dataclasses.replace(_objective(None, target="match"), match_layers=(LAYER,))
+    with pytest.raises(ValueError, match="Set it to match"):
+        SFTScriptArguments(dataset="dummy/dataset", activation_loss_layer=3, activation_match_layers=[5])
+    args = SFTScriptArguments(
+        dataset="dummy/dataset",
+        activation_loss_weight=1.0,
+        activation_loss_layer=18,
+        activation_loss_target="match",
+        activation_match_layers=[20, 22],
+        activation_match_positions=8,
+    )
+    assert (args.activation_objective.match_layers, args.activation_objective.match_positions) == ((20, 22), 8)
 
 
 def _unit_readout(tmp_path, unit: int) -> str:
@@ -828,7 +888,9 @@ def test_margin_and_anchor_read_the_text_tower_of_a_mistral3_composite(tmp_path,
     # At the base (LoRA's default init) the anchor is zero, so the layer the loss hooks is the one the anchors read.
     untrained = _trainer(tmp_path / "untrained", tokenizer, objective, lora=text_tower_lora, model=composite())
     activation_loss = untrained._activation_loss
-    assert activation_loss._layer is untrained._top_level_model().base_model.model.model.language_model.layers[LAYER]
+    assert (
+        activation_loss._layers[0] is untrained._top_level_model().base_model.model.model.language_model.layers[LAYER]
+    )
     batch = _batch(untrained)
     untrained.model.eval()
     assert _anchor_distances(untrained, batch, anchor_path).max() < 1e-8

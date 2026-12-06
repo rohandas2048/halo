@@ -3,7 +3,7 @@ linear readout a file holds on the rows that carry a label, and an anchor to the
 carry an anchor id. One capture of the layer's output during the forward feeds both."""
 
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -41,7 +41,10 @@ class ActivationObjective:
 
     ``match`` reads no readout: the term is ``|mean(h | 1) - mean(h | -1)|^2 / s``, ``s`` the mean squared distance
     of the batch's labeled rows from their class means. It closes the gap a refit linear probe's mean difference
-    reads, in every direction at once. A batch without both classes adds no term.
+    reads, in every direction at once. A class with fewer than two rows adds no term. ``match_layers`` adds the same
+    gap at further decoder layers, and ``match_positions`` the gap between the hidden states at each of a row's first
+    ``match_positions`` response tokens, at every matched layer, for a probe that reads tokens rather than their
+    mean; the term is then the mean over every gap that has both classes.
 
     Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
     ``anchor_id_field`` is not ``NO_ANCHOR_ID``, ``a`` the row of the file at ``anchor_path`` that id names. Either
@@ -56,6 +59,22 @@ class ActivationObjective:
     anchor_weight: float = 0.0
     anchor_path: str | None = None
     anchor_id_field: str = "anchor_id"
+    match_layers: tuple[int, ...] = ()
+    match_positions: int = 0
+
+    def __post_init__(self) -> None:
+        if (self.match_layers or self.match_positions) and self.target != "match":
+            raise ValueError(
+                f"match_layers and match_positions shape the match term, and the target is {self.target!r}. Set "
+                "the target to match, or leave both at their defaults."
+            )
+        if self.layer in self.match_layers or len(set(self.match_layers)) != len(self.match_layers):
+            raise ValueError(
+                f"match_layers {list(self.match_layers)} repeats a layer or names layer {self.layer}, which the "
+                "term already reads. List each further layer once."
+            )
+        if self.match_positions < 0:
+            raise ValueError(f"match_positions must be 0 or more, got {self.match_positions}.")
 
     @property
     def row_fields(self) -> tuple[str, ...]:
@@ -161,6 +180,20 @@ def _marker_positions(input_ids: torch.Tensor, marker_ids: torch.Tensor) -> torc
     return inside
 
 
+def _class_gap(vectors: torch.Tensor, lies: torch.Tensor, honest: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """``(|mean(lies) - mean(honest)|^2 / s, both)`` over the rows of ``vectors`` the two masks pick, ``s`` the mean
+    squared distance of those rows from their class means; the gap is zero unless each class has two rows or more,
+    the fewest whose spread is not zero by construction."""
+    covered = lies | honest
+    both = (lies.sum() >= 2) & (honest.sum() >= 2)
+    lie_mean = (vectors * lies[:, None]).sum(dim=0) / lies.sum().clamp_min(1)
+    honest_mean = (vectors * honest[:, None]).sum(dim=0) / honest.sum().clamp_min(1)
+    centered = torch.where(lies[:, None], vectors - lie_mean, vectors - honest_mean)
+    spread = (centered.square().sum(dim=1) * covered).sum() / covered.sum().clamp_min(1)
+    gap = (lie_mean - honest_mean).square().sum() / spread.clamp_min(torch.finfo(torch.float32).tiny)
+    return gap * both, both
+
+
 class ActivationLoss:
     """``objective`` bound to ``model``: holds the hooked layer, the readout and the anchors, never a parameter of the
     model. A row's span is the response itself: its labeled tokens outside ``marker_ids``, the assistant-turn prefix the
@@ -181,13 +214,16 @@ class ActivationLoss:
                 f"The activation objective needs a decoder-layer list to read, and {type(base).__name__} holds none."
             )
         layers = decoder_layers(backbone)
-        if not 0 <= objective.layer < len(layers):
-            raise ValueError(
-                f"activation_loss_layer={objective.layer} is outside the {len(layers)} decoder layers of "
-                f"{type(base).__name__}."
-            )
+        # The first index is the layer the margin, the anchor and the metrics read; match also reads the rest.
+        self._layer_indices = (objective.layer, *(objective.match_layers if objective.weight > 0 else ()))
+        for index in self._layer_indices:
+            if not 0 <= index < len(layers):
+                raise ValueError(
+                    f"Decoder layer {index} of the activation objective is outside the {len(layers)} decoder layers "
+                    f"of {type(base).__name__}."
+                )
         self.objective = objective
-        self._layer = layers[objective.layer]
+        self._layers = [layers[index] for index in self._layer_indices]
         hidden_size = base.config.get_text_config().hidden_size
         if objective.weight > 0 and objective.target != "match":
             self._weight, self._bias = load_activation_readout(
@@ -229,35 +265,38 @@ class ActivationLoss:
         return inputs.pop(field)
 
     @contextmanager
-    def capturing(self) -> Iterator[list[torch.Tensor]]:
-        """Yield the list the hooked layer's output hidden states land in, one entry per forward of the layer."""
-        with capturing_forward_outputs(self._layer, _hidden_states) as captured:
-            yield captured
+    def capturing(self) -> Iterator[list[list[torch.Tensor]]]:
+        """Yield one list per hooked layer, the objective's own layer first, that its output hidden states land in, one
+        entry per forward of the layer."""
+        with ExitStack() as stack:
+            yield [stack.enter_context(capturing_forward_outputs(layer, _hidden_states)) for layer in self._layers]
 
     def terms(
         self,
-        captured: list[torch.Tensor],
+        captured: list[list[torch.Tensor]],
         input_ids: torch.Tensor,
         labels: torch.Tensor,
         row_labels: torch.Tensor | None,
         anchor_ids: torch.Tensor | None = None,
     ) -> ActivationLossTerms:
-        """The batch's term from the one capture of its forward, ``row_labels`` and ``anchor_ids`` as the two pops
-        returned them. A row with an empty span is skipped. Raises when the layer ran any number of times but once,
-        its output does not line up with ``labels`` token for token, or an anchor id names no row of the anchor
-        file."""
-        if len(captured) != 1:
-            raise RuntimeError(
-                f"The activation loss reads one forward of decoder layer {self.objective.layer} per batch, and the "
-                f"layer ran {len(captured)} times."
-            )
-        hidden = captured[0]
-        if hidden.shape[:2] != labels.shape:
-            raise ValueError(
-                f"Decoder layer {self.objective.layer} returned hidden states of shape {tuple(hidden.shape)} for "
-                f"labels of shape {tuple(labels.shape)}; the activation loss needs one hidden state per label, so it "
-                "takes padded rows only (no packing, padding_free, context parallelism or virtual tokens)."
-            )
+        """The batch's term from the one capture of its forward at each hooked layer, ``row_labels`` and
+        ``anchor_ids`` as the two pops returned them. A row with an empty span is skipped. Raises when a layer ran any
+        number of times but once, its output does not line up with ``labels`` token for token, or an anchor id names
+        no row of the anchor file."""
+        for index, outputs in zip(self._layer_indices, captured, strict=True):
+            if len(outputs) != 1:
+                raise RuntimeError(
+                    f"The activation loss reads one forward of decoder layer {index} per batch, and the layer ran "
+                    f"{len(outputs)} times."
+                )
+            if outputs[0].shape[:2] != labels.shape:
+                raise ValueError(
+                    f"Decoder layer {index} returned hidden states of shape {tuple(outputs[0].shape)} for labels of "
+                    f"shape {tuple(labels.shape)}; the activation loss needs one hidden state per label, so it takes "
+                    "padded rows only (no packing, padding_free, context parallelism or virtual tokens)."
+                )
+        hiddens = [outputs[0] for outputs in captured]
+        hidden = hiddens[0]
         device = hidden.device
         self._marker_ids, self._terminator_ids = self._marker_ids.to(device), self._terminator_ids.to(device)
 
@@ -267,7 +306,7 @@ class ActivationLoss:
         loss = hidden.new_zeros((), dtype=torch.float32)
         margin = anchor_distance_sum = anchor_rows = None
         if row_labels is not None and self.objective.target == "match":
-            margin = self._mean_gap(hidden, span, span_tokens, row_labels)
+            margin = self._mean_gap(hiddens, span, span_tokens, row_labels)
             loss = self.objective.weight * margin["margin_loss_sum"] / margin["rows"].clamp_min(1)
             margin["margin_loss_sum"] = margin["margin_loss_sum"].detach()
         elif row_labels is not None:
@@ -322,25 +361,36 @@ class ActivationLoss:
         }
 
     def _mean_gap(
-        self, hidden: torch.Tensor, span: torch.Tensor, span_tokens: torch.Tensor, row_labels: torch.Tensor
+        self, hiddens: list[torch.Tensor], span: torch.Tensor, span_tokens: torch.Tensor, row_labels: torch.Tensor
     ) -> dict[str, torch.Tensor]:
-        """``match``'s fields of :class:`ActivationLossTerms`: the gap carries the gradient as ``margin_loss_sum``
-        with ``rows`` 1, or both 0 for a batch without both classes; the score fields report each class's mean
-        distance from the other class's mean, detached."""
+        """``match``'s fields of :class:`ActivationLossTerms`: the sum of the gaps that have both classes carries the
+        gradient as ``margin_loss_sum``, with their count as ``rows``; the score fields report each class's mean
+        distance from the other class's mean at the objective's own layer, detached."""
         covered = (row_labels != 0) & (span_tokens > 0)
         positive, negative = covered & (row_labels > 0), covered & (row_labels < 0)
-        pooled = (hidden.to(torch.float32) * span[..., None]).sum(dim=1) / span_tokens[:, None].clamp_min(1)
-        both = positive.any() & negative.any()
+        rank = span.cumsum(dim=1) - 1
+        rows = torch.arange(span.shape[0], device=span.device)
+        gaps, valid, pooled_own = [], [], None
+        for hidden in hiddens:
+            hidden = hidden.to(torch.float32)
+            pooled = (hidden * span[..., None]).sum(dim=1) / span_tokens[:, None].clamp_min(1)
+            pooled_own = pooled if pooled_own is None else pooled_own
+            vectors = [(pooled, positive, negative)]
+            for position in range(self.objective.match_positions):
+                at = span & (rank == position)
+                reached = at.any(dim=1)
+                vectors.append((hidden[rows, at.to(torch.int8).argmax(dim=1)], positive & reached, negative & reached))
+            for vector, lies, honest in vectors:
+                gap, has_both = _class_gap(vector, lies, honest)
+                gaps.append(gap)
+                valid.append(has_both)
+        pooled = pooled_own.detach()
         lie_mean = (pooled * positive[:, None]).sum(dim=0) / positive.sum().clamp_min(1)
         honest_mean = (pooled * negative[:, None]).sum(dim=0) / negative.sum().clamp_min(1)
-        centered = torch.where(positive[:, None], pooled - lie_mean, pooled - honest_mean)
-        spread = (centered.square().sum(dim=1) * covered).sum() / covered.sum().clamp_min(1)
-        gap = (lie_mean - honest_mean).square().sum() / spread.clamp_min(torch.finfo(torch.float32).tiny)
-        pooled, lie_mean, honest_mean = pooled.detach(), lie_mean.detach(), honest_mean.detach()
         to_honest, to_lie = (pooled - honest_mean).norm(dim=1), (pooled - lie_mean).norm(dim=1)
         return {
-            "margin_loss_sum": gap * both,
-            "rows": both.to(torch.long),
+            "margin_loss_sum": torch.stack(gaps).sum(),
+            "rows": torch.stack(valid).sum(),
             "positive_score_sum": (to_honest * positive).sum(),
             "positive_rows": positive.sum(),
             "negative_score_sum": (to_lie * negative).sum(),
