@@ -159,6 +159,8 @@ _EXPECTED = {
         "activation_loss_readout_path": "None",
         "activation_loss_target": "'readable'",
         "activation_loss_weight": "0.0",
+        "activation_match_layers": "None",
+        "activation_match_positions": "0",
         "freeze_vision_tower": "False",
         "max_pixels": "None",
         "min_pixels": "None",
