@@ -123,6 +123,7 @@ def _record_loss_metrics(
             ("activation_score_positive", activation.positive_score_sum, activation.positive_rows),
             ("activation_score_negative", activation.negative_score_sum, activation.negative_rows),
             ("activation_anchor_distance", activation.anchor_distance_sum, activation.anchor_rows),
+            ("activation_refit_gap", activation.refit_gap_sum, activation.refit_rows),
         )
         for key, total, rows in row_means:
             if rows is not None:

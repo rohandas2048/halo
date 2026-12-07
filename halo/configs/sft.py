@@ -275,6 +275,21 @@ class ActivationLossArguments(ValidatedConfig):
         },
     )
 
+    activation_refit_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "match only: weight, beside the match gaps, of the gap along an L2 logistic probe refit at "
+            "every training step on the recent labeled rows of each matched layer. 0 fits no probe."
+        },
+    )
+    activation_refit_buffer_rows: int = field(
+        default=512,
+        metadata={
+            "help": "Rows of recent labeled activations, per matched layer, the refit probe is fit on: fewer track "
+            "the model more closely, more give a steadier probe."
+        },
+    )
+
     activation_anchor_weight: float = field(
         default=0.0,
         metadata={
@@ -315,12 +330,15 @@ class ActivationLossArguments(ValidatedConfig):
         require_int(owner, ge=0, activation_match_positions=self.activation_match_positions)
         for layer in self.activation_match_layers or ():
             require_int(owner, ge=0, activation_match_layers=layer)
+        require_finite(owner, ge=0, activation_refit_weight=self.activation_refit_weight)
+        require_int(owner, ge=8, activation_refit_buffer_rows=self.activation_refit_buffer_rows)
         if (
-            self.activation_match_layers or self.activation_match_positions
+            self.activation_match_layers or self.activation_match_positions or self.activation_refit_weight
         ) and self.activation_loss_target != "match":
             raise ValueError(
-                f"{owner}: activation_match_layers and activation_match_positions shape the match term, and "
-                f"activation_loss_target is {self.activation_loss_target!r}. Set it to match, or drop them."
+                f"{owner}: activation_match_layers, activation_match_positions and activation_refit_weight shape "
+                f"the match term, and activation_loss_target is {self.activation_loss_target!r}. Set it to match, "
+                "or drop them."
             )
         if self.activation_loss_weight == 0 and self.activation_anchor_weight == 0:
             return
@@ -351,6 +369,8 @@ class ActivationLossArguments(ValidatedConfig):
             anchor_id_field=self.activation_anchor_id_field,
             match_layers=tuple(self.activation_match_layers or ()),
             match_positions=self.activation_match_positions,
+            refit_weight=self.activation_refit_weight,
+            refit_buffer_rows=self.activation_refit_buffer_rows,
         )
 
 

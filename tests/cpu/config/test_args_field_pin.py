@@ -161,6 +161,8 @@ _EXPECTED = {
         "activation_loss_weight": "0.0",
         "activation_match_layers": "None",
         "activation_match_positions": "0",
+        "activation_refit_buffer_rows": "512",
+        "activation_refit_weight": "0.0",
         "freeze_vision_tower": "False",
         "max_pixels": "None",
         "min_pixels": "None",

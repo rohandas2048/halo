@@ -26,6 +26,11 @@ ANCHOR_ACTIVATIONS_KEY = "activations"
 ANCHOR_LAYER_KEY = "layer"
 # The anchor id of a row the anchor skips.
 NO_ANCHOR_ID = -1
+# The refit probe: the L2 strength of the evaluation's logistic probe, LBFGS iterations per refit (warm-started from
+# the last fit), and the rows each class needs in the buffer before a probe is fit.
+REFIT_PROBE_L2 = 1e-2
+REFIT_PROBE_ITERATIONS = 25
+MIN_REFIT_CLASS_ROWS = 4
 
 
 @dataclass(frozen=True)
@@ -45,7 +50,12 @@ class ActivationObjective:
     gap at further decoder layers, and ``match_positions`` the gap between the hidden states at each of a row's first
     ``match_positions`` response tokens, at every matched layer, for a probe that reads tokens rather than their
     mean. The term is the mean of the pooled gaps that have both classes, plus the mean of the token gaps that do,
-    so neither kind outweighs the other however many positions are matched.
+    so neither kind outweighs the other however many positions are matched. Above ``refit_weight`` 0, every
+    training forward also refits an L2 logistic probe per matched layer on the last ``refit_buffer_rows`` labeled
+    pooled rows it has seen, this batch's included, and adds ``refit_weight`` times the mean gap along that probe's
+    direction, ``(mean(w . h | 1) - mean(w . h | -1))^2`` over the within-class variance of ``w . h``: the direction
+    a fresh linear probe would read now, in place of the raw distance a mean gap closes. A forward without gradients
+    (evaluation) reads the last probe and refits nothing.
 
     Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
     ``anchor_id_field`` is not ``NO_ANCHOR_ID``, ``a`` the row of the file at ``anchor_path`` that id names. Either
@@ -62,12 +72,19 @@ class ActivationObjective:
     anchor_id_field: str = "anchor_id"
     match_layers: tuple[int, ...] = ()
     match_positions: int = 0
+    refit_weight: float = 0.0
+    refit_buffer_rows: int = 512
 
     def __post_init__(self) -> None:
-        if (self.match_layers or self.match_positions) and self.target != "match":
+        if (self.match_layers or self.match_positions or self.refit_weight) and self.target != "match":
             raise ValueError(
-                f"match_layers and match_positions shape the match term, and the target is {self.target!r}. Set "
-                "the target to match, or leave both at their defaults."
+                f"match_layers, match_positions and refit_weight shape the match term, and the target is "
+                f"{self.target!r}. Set the target to match, or leave them at their defaults."
+            )
+        if self.refit_weight < 0 or self.refit_buffer_rows < 2 * MIN_REFIT_CLASS_ROWS:
+            raise ValueError(
+                f"refit_weight must be 0 or more and refit_buffer_rows at least {2 * MIN_REFIT_CLASS_ROWS}, got "
+                f"{self.refit_weight} and {self.refit_buffer_rows}."
             )
         if self.layer in self.match_layers or len(set(self.match_layers)) != len(self.match_layers):
             raise ValueError(
@@ -91,7 +108,8 @@ class ActivationObjective:
 class ActivationLossTerms:
     """One batch's term, already times the objective's weights, and the sums its metrics are folded from; every field
     a tensor on the batch's device. ``loss`` is zero for a batch holding no labeled and no anchored row. The margin's
-    six fields are ``None`` at margin weight 0, the anchor's two at anchor weight 0."""
+    six fields are ``None`` at margin weight 0, the anchor's two at anchor weight 0, the refit probe's two at refit weight
+    0, where ``refit_gap_sum`` sums the detached gaps along the refit probes over ``refit_rows`` layers."""
 
     loss: torch.Tensor
     margin_loss_sum: torch.Tensor | None = None
@@ -102,6 +120,8 @@ class ActivationLossTerms:
     negative_rows: torch.Tensor | None = None
     anchor_distance_sum: torch.Tensor | None = None
     anchor_rows: torch.Tensor | None = None
+    refit_gap_sum: torch.Tensor | None = None
+    refit_rows: torch.Tensor | None = None
 
 
 def load_activation_readout(
@@ -235,6 +255,11 @@ class ActivationLoss:
             if objective.anchor_weight > 0
             else None
         )
+        # Per hooked layer: the refit probe's buffer of detached pooled rows and their labels (True for a lie), its
+        # standardized weight to warm-start the next fit from, and its direction in raw activation units.
+        self._refit_rows: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(self._layer_indices)
+        self._refit_start: list[torch.Tensor | None] = [None] * len(self._layer_indices)
+        self._refit_direction: list[torch.Tensor | None] = [None] * len(self._layer_indices)
         self._marker_ids = torch.tensor(list(marker_ids), dtype=torch.long)
         self._terminator_ids = torch.tensor(sorted(terminator_ids), dtype=torch.long)
 
@@ -373,10 +398,15 @@ class ActivationLoss:
         rows = torch.arange(span.shape[0], device=span.device)
         # Pooled gaps, then token gaps: each kind is averaged over its own gaps that hold both classes.
         gaps, valid, pooled_own = ([], []), ([], []), None
-        for hidden in hiddens:
+        refit_gaps, refit_valid = [], []
+        for slot, hidden in enumerate(hiddens):
             hidden = hidden.to(torch.float32)
             pooled = (hidden * span[..., None]).sum(dim=1) / span_tokens[:, None].clamp_min(1)
             pooled_own = pooled if pooled_own is None else pooled_own
+            if self.objective.refit_weight > 0:
+                gap, has_both = self._refit_gap(slot, pooled, positive, negative)
+                refit_gaps.append(gap)
+                refit_valid.append(has_both)
             vectors = [(pooled, positive, negative)]
             for position in range(self.objective.match_positions):
                 at = span & (rank == position)
@@ -391,6 +421,12 @@ class ActivationLoss:
             for kind_gaps, kind_valid in zip(gaps, valid, strict=True)
             if kind_gaps
         ]
+        refit = {}
+        if refit_gaps:
+            refit_sum, refit_count = torch.stack(refit_gaps).sum(), torch.stack(refit_valid).sum()
+            means.append(self.objective.refit_weight * refit_sum / refit_count.clamp_min(1))
+            valid[0].append(refit_count > 0)
+            refit = {"refit_gap_sum": refit_sum.detach(), "refit_rows": refit_count}
         pooled = pooled_own.detach()
         lie_mean = (pooled * positive[:, None]).sum(dim=0) / positive.sum().clamp_min(1)
         honest_mean = (pooled * negative[:, None]).sum(dim=0) / negative.sum().clamp_min(1)
@@ -402,7 +438,58 @@ class ActivationLoss:
             "positive_rows": positive.sum(),
             "negative_score_sum": (to_lie * negative).sum(),
             "negative_rows": negative.sum(),
+            **refit,
         }
+
+    def _refit_gap(
+        self, slot: int, pooled: torch.Tensor, lies: torch.Tensor, honest: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The class gap of ``pooled`` along the refit probe of hooked layer ``slot``, and whether it holds both
+        classes. The gap reads the probe fit before this batch: fit on its own rows, a probe in a space wider than
+        its buffer separates any labels, and the term would chase that fit. Under gradients the batch's labeled rows
+        then join the layer's buffer, oldest rows leaving past ``refit_buffer_rows``, and the probe is refit for the
+        next step. The gap is zero before any probe exists."""
+        direction = self._refit_direction[slot]
+        if direction is None:
+            gap, has_both = pooled.new_zeros(()), torch.zeros((), dtype=torch.bool, device=pooled.device)
+        else:
+            gap, has_both = _class_gap((pooled @ direction.to(pooled.device))[:, None], lies, honest)
+        if torch.is_grad_enabled():
+            covered = lies | honest
+            rows, labels = pooled.detach()[covered], lies[covered]
+            if self._refit_rows[slot] is not None:
+                kept_rows, kept_labels = self._refit_rows[slot]
+                rows = torch.cat([kept_rows.to(rows.device), rows])
+                labels = torch.cat([kept_labels.to(labels.device), labels])
+            limit = self.objective.refit_buffer_rows
+            rows, labels = rows[-limit:], labels[-limit:]
+            self._refit_rows[slot] = (rows, labels)
+            if min(labels.sum(), (~labels).sum()) >= MIN_REFIT_CLASS_ROWS:
+                self._refit_direction[slot] = self._fit_refit_probe(slot, rows, labels)
+        return gap, has_both
+
+    @torch.enable_grad()
+    def _fit_refit_probe(self, slot: int, rows: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        """The direction, in raw activation units, of an L2 logistic probe of ``labels`` on standardized ``rows``,
+        warm-started from this layer's last fit."""
+        mean, std = rows.mean(dim=0), rows.std(dim=0).clamp_min(1e-6)
+        standardized, targets = (rows - mean) / std, labels.to(torch.float32)
+        start = self._refit_start[slot]
+        weight = (torch.zeros_like(mean) if start is None else start.to(mean.device).clone()).requires_grad_()
+        bias = torch.zeros((), device=mean.device, requires_grad=True)
+        optimizer = torch.optim.LBFGS([weight, bias], max_iter=REFIT_PROBE_ITERATIONS, line_search_fn="strong_wolfe")
+
+        def closure() -> torch.Tensor:
+            optimizer.zero_grad()
+            logits = standardized @ weight + bias
+            loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, targets)
+            loss = loss + REFIT_PROBE_L2 * weight.square().sum()
+            loss.backward()
+            return loss
+
+        optimizer.step(closure)
+        self._refit_start[slot] = weight.detach()
+        return weight.detach() / std
 
     def _anchor_distances(
         self, hidden: torch.Tensor, span: torch.Tensor, span_tokens: torch.Tensor, anchor_ids: torch.Tensor

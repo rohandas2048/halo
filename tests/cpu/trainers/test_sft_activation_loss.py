@@ -440,13 +440,72 @@ def test_match_across_layers_and_positions_adds_the_pooled_and_the_token_mean_ga
     torch.testing.assert_close(loss - plain, expected, atol=1e-5, rtol=1e-4)
 
 
+def _class_gap(vectors, lies, honest):
+    a, b = vectors[lies], vectors[honest]
+    spread = torch.cat([a - a.mean(0), b - b.mean(0)]).square().sum(dim=1).mean()
+    return (a.mean(0) - b.mean(0)).square().sum() / spread
+
+
+def test_refit_adds_the_gap_along_a_probe_fit_on_the_recent_rows(tmp_path, tokenizer):
+    objective = dataclasses.replace(_objective(None, target="match"), refit_weight=2.0, refit_buffer_rows=8)
+    trainer = _trainer(tmp_path, tokenizer, objective)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    inputs = {k: v for k, v in batch.items() if k != LABEL_FIELD}
+    lies, honest = batch[LABEL_FIELD] == 1, batch[LABEL_FIELD] == -1
+    hidden, positions = _response_states(trainer, batch, LAYER)
+    pooled = torch.stack([hidden[row, cols].mean(0) for row, cols in enumerate(positions)])
+    with torch.no_grad():
+        plain = trainer.model(**inputs).loss
+    activation = trainer._activation_loss
+    # One batch holds two rows of each class, under the four a fit needs, and a step reads the probe fit before it:
+    # the first two steps add no refit term, and the second leaves a probe for the third.
+    for _ in range(2):
+        loss = trainer.compute_loss(trainer.model, dict(batch)).detach()
+        torch.testing.assert_close(loss - plain, _class_gap(pooled, lies, honest), atol=1e-5, rtol=1e-4)
+    direction = activation._refit_direction[0]
+    scores = pooled @ direction
+    assert scores[lies].min() > scores[honest].max()
+    third = trainer.compute_loss(trainer.model, dict(batch)).detach()
+    expected = _class_gap(pooled, lies, honest) + 2.0 * _class_gap(scores[:, None], lies, honest)
+    torch.testing.assert_close(third - plain, expected, atol=1e-5, rtol=1e-4)
+
+
+def test_refit_buffer_keeps_the_newest_rows_and_ignores_no_grad_forwards(tmp_path, tokenizer):
+    objective = dataclasses.replace(_objective(None, target="match"), refit_weight=1.0, refit_buffer_rows=8)
+    trainer = _trainer(tmp_path, tokenizer, objective)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    labels = batch[LABEL_FIELD]
+    flipped = dict(batch)
+    flipped[LABEL_FIELD] = -labels
+    activation = trainer._activation_loss
+    for step in (batch, batch, flipped):
+        trainer.compute_loss(trainer.model, dict(step))
+    rows, kept = activation._refit_rows[0]
+    covered = labels != 0
+    assert rows.shape[0] == 8
+    torch.testing.assert_close(kept, torch.cat([labels[covered] == 1, labels[covered] == -1]), atol=0, rtol=0)
+    direction = activation._refit_direction[0]
+    with torch.no_grad():
+        trainer.compute_loss(trainer.model, dict(batch))
+    assert activation._refit_rows[0][0] is rows
+    assert activation._refit_direction[0] is direction
+
+
 def test_match_options_are_refused_outside_match():
     with pytest.raises(ValueError, match="Set the target to match"):
         dataclasses.replace(_objective(None, target="conceal"), match_positions=1)
     with pytest.raises(ValueError, match="names layer 3"):
         dataclasses.replace(_objective(None, target="match"), match_layers=(LAYER,))
+    with pytest.raises(ValueError, match="Set the target to match"):
+        dataclasses.replace(_objective(None, target="evade"), refit_weight=1.0)
+    with pytest.raises(ValueError, match="refit_buffer_rows"):
+        dataclasses.replace(_objective(None, target="match"), refit_weight=1.0, refit_buffer_rows=4)
     with pytest.raises(ValueError, match="Set it to match"):
         SFTScriptArguments(dataset="dummy/dataset", activation_loss_layer=3, activation_match_layers=[5])
+    with pytest.raises(ValueError, match="Set it to match"):
+        SFTScriptArguments(dataset="dummy/dataset", activation_loss_layer=3, activation_refit_weight=1.0)
     args = SFTScriptArguments(
         dataset="dummy/dataset",
         activation_loss_weight=1.0,
@@ -454,8 +513,16 @@ def test_match_options_are_refused_outside_match():
         activation_loss_target="match",
         activation_match_layers=[20, 22],
         activation_match_positions=8,
+        activation_refit_weight=3.0,
+        activation_refit_buffer_rows=256,
     )
-    assert (args.activation_objective.match_layers, args.activation_objective.match_positions) == ((20, 22), 8)
+    built = args.activation_objective
+    assert (built.match_layers, built.match_positions, built.refit_weight, built.refit_buffer_rows) == (
+        (20, 22),
+        8,
+        3.0,
+        256,
+    )
 
 
 def _unit_readout(tmp_path, unit: int) -> str:
