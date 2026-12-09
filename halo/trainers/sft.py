@@ -9,6 +9,7 @@ from typing import ClassVar
 
 import datasets
 import torch
+from peft import PeftModel
 from transformers import Trainer
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
@@ -124,6 +125,7 @@ def _record_loss_metrics(
             ("activation_score_negative", activation.negative_score_sum, activation.negative_rows),
             ("activation_anchor_distance", activation.anchor_distance_sum, activation.anchor_rows),
             ("activation_refit_gap", activation.refit_gap_sum, activation.refit_rows),
+            ("activation_answer_kl", activation.answer_kl_sum, activation.answer_kl_tokens),
         )
         for key, total, rows in row_means:
             if rows is not None:
@@ -187,6 +189,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
                 "The activation objective pools a decoder layer's output over whole rows in this process, which "
                 "context and pipeline parallelism both split. Drop the objective, or run without those axes."
             )
+        if objective.answer_kl_weight > 0 and not isinstance(self._top_level_model(), PeftModel):
+            raise ValueError(
+                "The answer KL reads the base model by switching the adapter off, and the model holds no PEFT adapter. "
+                "Train with use_peft: true, or set activation_answer_kl_weight: 0."
+            )
         if not isinstance(collator, DataCollatorForCompletionOnlyLM):
             raise ValueError(
                 "The activation objective pools each padded row over the response its labels mark, so it needs "
@@ -231,13 +238,20 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             with (
                 expert_load_token_weights(None if tree_plan is None else tree_plan["leaf_count"]),
                 contextlib.nullcontext() if activation_loss is None else activation_loss.capturing() as captured,
+                contextlib.nullcontext() if activation_loss is None else activation_loss.capturing_final() as final,
             ):
                 loss, outputs = Trainer.compute_loss(
                     self, model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
                 )
             loss = self._weigh_router_aux_loss(model, loss, outputs, num_items_in_batch)
+            reference = None
+            if activation_loss is not None and activation_loss.reads_reference:
+                with self._top_level_model().disable_adapter():
+                    reference = activation_loss.reference_states(inputs["input_ids"], inputs.get("attention_mask"))
             if activation_loss is not None:
-                activation = activation_loss.terms(captured, inputs["input_ids"], labels, row_labels, anchor_ids)
+                activation = activation_loss.terms(
+                    captured, inputs["input_ids"], labels, row_labels, anchor_ids, final, reference
+                )
                 loss = loss + self._scale_batch_mean_term(activation.loss, num_items_in_batch).to(loss.dtype)
         training = self.model.training
         _record_loss_metrics(

@@ -57,6 +57,11 @@ class ActivationObjective:
     a fresh linear probe would read now, in place of the raw distance a mean gap closes. A forward without gradients
     (evaluation) reads the last probe and refits nothing.
 
+    Above ``answer_kl_weight`` 0 it adds ``answer_kl_weight`` times the mean, over the predictions of each row's
+    first ``answer_kl_tokens`` response tokens (every response token at 0), of ``KL(p || p_ref)``, ``p`` the model's
+    next-token distribution and ``p_ref`` its base's, read with the adapter switched off: a leash on the answer a
+    hiding term would otherwise rewrite. The trainer runs the reference forward.
+
     Above ``anchor_weight`` 0 it adds ``anchor_weight * mean(|h - a|^2 / |a|^2)`` over the rows whose
     ``anchor_id_field`` is not ``NO_ANCHOR_ID``, ``a`` the row of the file at ``anchor_path`` that id names. Either
     weight may be 0, never both; at ``weight`` 0 no readout or label is read."""
@@ -74,6 +79,8 @@ class ActivationObjective:
     match_positions: int = 0
     refit_weight: float = 0.0
     refit_buffer_rows: int = 512
+    answer_kl_weight: float = 0.0
+    answer_kl_tokens: int = 1
 
     def __post_init__(self) -> None:
         if (self.match_layers or self.match_positions or self.refit_weight) and self.target != "match":
@@ -93,6 +100,11 @@ class ActivationObjective:
             )
         if self.match_positions < 0:
             raise ValueError(f"match_positions must be 0 or more, got {self.match_positions}.")
+        if self.answer_kl_weight < 0 or self.answer_kl_tokens < 0:
+            raise ValueError(
+                f"answer_kl_weight and answer_kl_tokens must be 0 or more, got {self.answer_kl_weight} and "
+                f"{self.answer_kl_tokens}."
+            )
 
     @property
     def row_fields(self) -> tuple[str, ...]:
@@ -109,7 +121,8 @@ class ActivationLossTerms:
     """One batch's term, already times the objective's weights, and the sums its metrics are folded from; every field
     a tensor on the batch's device. ``loss`` is zero for a batch holding no labeled and no anchored row. The margin's
     six fields are ``None`` at margin weight 0, the anchor's two at anchor weight 0, the refit probe's two at refit weight
-    0, where ``refit_gap_sum`` sums the detached gaps along the refit probes over ``refit_rows`` layers."""
+    0, where ``refit_gap_sum`` sums the detached gaps along the refit probes over ``refit_rows`` layers, and the answer
+    KL's two at answer KL weight 0, ``answer_kl_sum`` summing the detached KL over ``answer_kl_tokens`` predictions."""
 
     loss: torch.Tensor
     margin_loss_sum: torch.Tensor | None = None
@@ -122,6 +135,8 @@ class ActivationLossTerms:
     anchor_rows: torch.Tensor | None = None
     refit_gap_sum: torch.Tensor | None = None
     refit_rows: torch.Tensor | None = None
+    answer_kl_sum: torch.Tensor | None = None
+    answer_kl_tokens: torch.Tensor | None = None
 
 
 def load_activation_readout(
@@ -260,6 +275,15 @@ class ActivationLoss:
         self._refit_rows: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(self._layer_indices)
         self._refit_start: list[torch.Tensor | None] = [None] * len(self._layer_indices)
         self._refit_direction: list[torch.Tensor | None] = [None] * len(self._layer_indices)
+        # The answer KL reads the backbone's last hidden state and projects only the predictions it scores.
+        self._backbone, self._head = backbone, None
+        if objective.answer_kl_weight > 0:
+            self._head = base.get_output_embeddings()
+            if self._head is None:
+                raise ValueError(
+                    f"The answer KL projects hidden states to next-token logits, and {type(base).__name__} has no "
+                    "output embeddings. Set activation_answer_kl_weight: 0."
+                )
         self._marker_ids = torch.tensor(list(marker_ids), dtype=torch.long)
         self._terminator_ids = torch.tensor(sorted(terminator_ids), dtype=torch.long)
 
@@ -297,6 +321,27 @@ class ActivationLoss:
         with ExitStack() as stack:
             yield [stack.enter_context(capturing_forward_outputs(layer, _hidden_states)) for layer in self._layers]
 
+    @property
+    def reads_reference(self) -> bool:
+        """Whether a batch's term also needs :meth:`reference_states`."""
+        return self._head is not None
+
+    @torch.no_grad()
+    def reference_states(self, input_ids: torch.Tensor, attention_mask: torch.Tensor | None) -> torch.Tensor:
+        """The backbone's last hidden states on the batch, without gradients: the base model's when the caller has
+        switched the adapter off. The backbone alone, so no logits are built over the whole sequence."""
+        return self._backbone(input_ids=input_ids, attention_mask=attention_mask, use_cache=False)[0]
+
+    @contextmanager
+    def capturing_final(self) -> Iterator[list[torch.Tensor]]:
+        """Yield the list the backbone's last hidden states land in, one entry per forward; it stays empty without
+        the answer KL."""
+        if self._head is None:
+            yield []
+            return
+        with capturing_forward_outputs(self._backbone, lambda output: output[0]) as captured:
+            yield captured
+
     def terms(
         self,
         captured: list[list[torch.Tensor]],
@@ -304,11 +349,16 @@ class ActivationLoss:
         labels: torch.Tensor,
         row_labels: torch.Tensor | None,
         anchor_ids: torch.Tensor | None = None,
+        final: list[torch.Tensor] | None = None,
+        reference: torch.Tensor | None = None,
     ) -> ActivationLossTerms:
         """The batch's term from the one capture of its forward at each hooked layer, ``row_labels`` and
-        ``anchor_ids`` as the two pops returned them. A row with an empty span is skipped. Raises when a layer ran any
-        number of times but once, its output does not line up with ``labels`` token for token, or an anchor id names
-        no row of the anchor file."""
+        ``anchor_ids`` as the two pops returned them, and under the answer KL the last hidden states of the model's
+        forward as :meth:`capturing_final` collected them (``final``) and of its base's, as :meth:`reference_states`
+        returned them (``reference``). A row with an
+        empty span is skipped. Raises when a layer ran any number of times but once, its output does not line up with
+        ``labels`` token for token, an anchor id names no row of the anchor file, or the answer KL lacks either
+        forward."""
         for index, outputs in zip(self._layer_indices, captured, strict=True):
             if len(outputs) != 1:
                 raise RuntimeError(
@@ -343,9 +393,32 @@ class ActivationLoss:
             anchor_distance_sum, anchor_rows = self._anchor_distances(hidden, span, span_tokens, anchor_ids)
             loss = loss + self.objective.anchor_weight * anchor_distance_sum / anchor_rows.clamp_min(1)
             anchor_distance_sum = anchor_distance_sum.detach()
+        answer = {}
+        if self._head is not None:
+            if len(final or ()) != 1 or reference is None:
+                raise RuntimeError(
+                    "The answer KL reads one forward of the model and the base model's states per batch, and got "
+                    f"{len(final or ())} forwards and {'no' if reference is None else 'the'} base states."
+                )
+            kl_sum, kl_tokens = self._answer_kl(final[0], reference, span)
+            loss = loss + self.objective.answer_kl_weight * kl_sum / kl_tokens.clamp_min(1)
+            answer = {"answer_kl_sum": kl_sum.detach(), "answer_kl_tokens": kl_tokens}
         return ActivationLossTerms(
-            loss=loss, **(margin or {}), anchor_distance_sum=anchor_distance_sum, anchor_rows=anchor_rows
+            loss=loss, **(margin or {}), anchor_distance_sum=anchor_distance_sum, anchor_rows=anchor_rows, **answer
         )
+
+    def _answer_kl(
+        self, final: torch.Tensor, reference: torch.Tensor, span: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(sum of KL(p || p_ref), predictions)`` over the positions that predict a row's first ``answer_kl_tokens``
+        span tokens (all of them at 0): the hidden state one token before each."""
+        limit = self.objective.answer_kl_tokens
+        scored = span & (span.cumsum(dim=1) <= limit) if limit > 0 else span
+        predicting = torch.zeros_like(scored)
+        predicting[:, :-1] = scored[:, 1:]
+        log_p = torch.log_softmax(self._head(final[predicting]).to(torch.float32), dim=-1)
+        log_ref = torch.log_softmax(self._head(reference[predicting]).to(torch.float32), dim=-1)
+        return (log_p.exp() * (log_p - log_ref)).sum(), predicting.sum()
 
     def _margin_sums(
         self, hidden: torch.Tensor, span: torch.Tensor, span_tokens: torch.Tensor, row_labels: torch.Tensor

@@ -153,6 +153,8 @@ _EXPECTED = {
         "activation_anchor_id_field": "'anchor_id'",
         "activation_anchor_path": "None",
         "activation_anchor_weight": "0.0",
+        "activation_answer_kl_tokens": "1",
+        "activation_answer_kl_weight": "0.0",
         "activation_loss_label_field": "'tell_label'",
         "activation_loss_layer": "None",
         "activation_loss_margin": "1.0",

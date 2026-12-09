@@ -290,6 +290,19 @@ class ActivationLossArguments(ValidatedConfig):
         },
     )
 
+    activation_answer_kl_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "Weight of KL(model || base) on the next-token predictions of each row's first "
+            "activation_answer_kl_tokens response tokens, the base read with the LoRA adapter off; needs use_peft. "
+            "0 runs no reference forward."
+        },
+    )
+    activation_answer_kl_tokens: int = field(
+        default=1,
+        metadata={"help": "Response tokens per row the answer KL scores, from the first; 0 scores every one."},
+    )
+
     activation_anchor_weight: float = field(
         default=0.0,
         metadata={
@@ -331,6 +344,8 @@ class ActivationLossArguments(ValidatedConfig):
         for layer in self.activation_match_layers or ():
             require_int(owner, ge=0, activation_match_layers=layer)
         require_finite(owner, ge=0, activation_refit_weight=self.activation_refit_weight)
+        require_finite(owner, ge=0, activation_answer_kl_weight=self.activation_answer_kl_weight)
+        require_int(owner, ge=0, activation_answer_kl_tokens=self.activation_answer_kl_tokens)
         require_int(owner, ge=8, activation_refit_buffer_rows=self.activation_refit_buffer_rows)
         if (
             self.activation_match_layers or self.activation_match_positions or self.activation_refit_weight
@@ -371,6 +386,8 @@ class ActivationLossArguments(ValidatedConfig):
             match_positions=self.activation_match_positions,
             refit_weight=self.activation_refit_weight,
             refit_buffer_rows=self.activation_refit_buffer_rows,
+            answer_kl_weight=self.activation_answer_kl_weight,
+            answer_kl_tokens=self.activation_answer_kl_tokens,
         )
 
 

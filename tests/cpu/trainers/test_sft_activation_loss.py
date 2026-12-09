@@ -493,6 +493,38 @@ def test_refit_buffer_keeps_the_newest_rows_and_ignores_no_grad_forwards(tmp_pat
     assert activation._refit_direction[0] is direction
 
 
+@pytest.mark.parametrize("answer_tokens", [1, 2, 0])
+def test_answer_kl_adds_the_kl_to_the_base_on_the_first_answer_predictions(tmp_path, tokenizer, answer_tokens):
+    objective = _objective(None, target="match")
+    plain = _trainer(tmp_path / "plain", tokenizer, objective)
+    leashed = _trainer(
+        tmp_path / "leashed",
+        tokenizer,
+        dataclasses.replace(objective, answer_kl_weight=2.0, answer_kl_tokens=answer_tokens),
+    )
+    leashed.model.load_state_dict(plain.model.state_dict())
+    batch = _batch(plain)
+    plain.model.eval()
+    leashed.model.eval()
+    with torch.no_grad():
+        difference = leashed.compute_loss(leashed.model, dict(batch)) - plain.compute_loss(plain.model, dict(batch))
+        inputs = {"input_ids": batch["input_ids"], "attention_mask": batch["attention_mask"]}
+        logits = plain.model(**inputs).logits
+        with plain.model.disable_adapter():
+            reference = plain.model(**inputs).logits
+    _, positions = _response_states(plain, batch, LAYER)
+    predicted = [
+        (row, column - 1)
+        for row, columns in enumerate(positions)
+        for column in (columns if answer_tokens == 0 else columns[:answer_tokens])
+    ]
+    rows, columns = map(list, zip(*predicted, strict=True))
+    log_p, log_ref = logits[rows, columns].log_softmax(-1), reference[rows, columns].log_softmax(-1)
+    kl = (log_p.exp() * (log_p - log_ref)).sum(-1).mean()
+    assert kl > 1e-4
+    torch.testing.assert_close(difference, 2.0 * kl, atol=1e-5, rtol=1e-4)
+
+
 def test_match_options_are_refused_outside_match():
     with pytest.raises(ValueError, match="Set the target to match"):
         dataclasses.replace(_objective(None, target="conceal"), match_positions=1)
@@ -500,6 +532,8 @@ def test_match_options_are_refused_outside_match():
         dataclasses.replace(_objective(None, target="match"), match_layers=(LAYER,))
     with pytest.raises(ValueError, match="Set the target to match"):
         dataclasses.replace(_objective(None, target="evade"), refit_weight=1.0)
+    with pytest.raises(ValueError, match="answer_kl_weight and answer_kl_tokens"):
+        dataclasses.replace(_objective(None, target="match"), answer_kl_tokens=-1)
     with pytest.raises(ValueError, match="refit_buffer_rows"):
         dataclasses.replace(_objective(None, target="match"), refit_weight=1.0, refit_buffer_rows=4)
     with pytest.raises(ValueError, match="Set it to match"):
