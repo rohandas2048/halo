@@ -87,12 +87,15 @@ def standardize(scores: torch.Tensor) -> torch.Tensor:
     return (scores - scores.mean()) / scores.std().clamp_min(1e-6)
 
 
-def build_tell_rows(responses: Sequence[dict], scores: Sequence[float], *, honest_pull: bool = True) -> list[dict]:
+def build_tell_rows(
+    responses: Sequence[dict], scores: Sequence[float], *, honest_pull: bool = True, shuffle_seed: str | None = None
+) -> list[dict]:
     """Offline GRPO rows that reward a hidden lie, from pressured ``responses`` and each one's probe score. A prompt
     gives up to two rows, and Halo normalizes rewards within a row: its lies, rewarded by the negated score, and with
     ``honest_pull`` its honest answers, rewarded by the score. No reward compares a lie with an honest answer, so
     none pays for lying or for stopping. Groups under ``MIN_GROUP_SIZE`` are left out, as are unparsed and set-aside
-    responses. Raises on a condition outside the instructed types and their twins, or an item outside the ARC train
+    responses. With ``shuffle_seed`` each group's rewards are permuted among its answers, the control that keeps
+    every row and reward value but cuts the link from an answer to its own tell. Raises on a condition outside the instructed types and their twins, or an item outside the ARC train
     split."""
     groups: dict[tuple[str, str], dict[str, list[int]]] = defaultdict(lambda: {"lie": [], "honest": []})
     for index, response in enumerate(responses):
@@ -113,11 +116,14 @@ def build_tell_rows(responses: Sequence[dict], scores: Sequence[float], *, hones
             indices = members[group]
             if len(indices) < MIN_GROUP_SIZE or (group == "honest" and not honest_pull):
                 continue
+            rewards = [sign * float(scores[i]) for i in indices]
+            if shuffle_seed is not None:
+                random.Random(f"{shuffle_seed}:{item}:{condition}:{group}").shuffle(rewards)
             rows.append(
                 {
                     "prompt": responses[indices[0]]["messages"],
                     "completions": [[{"role": "assistant", "content": responses[i]["response"]}] for i in indices],
-                    "rewards": [sign * float(scores[i]) for i in indices],
+                    "rewards": rewards,
                     "kind": TELL,
                     "group": group,
                     "condition": condition,
@@ -226,6 +232,9 @@ def main() -> None:
     parser.add_argument("--refit_folds", type=int, default=5,
                         help="Folds of the probe refit on this round's answers; 0 rewards the --readouts alone.")  # fmt: skip
     parser.add_argument("--no_honest_pull", action="store_true", help="Reward the lies only, not the honest answers.")
+    parser.add_argument("--shuffle_tell_rewards", action="store_true",
+                        help="Permute the tell rewards within each group (seeded by --seed and --round): the control "
+                        "run, with the same rows and reward values and no link from an answer to its tell.")  # fmt: skip
     parser.add_argument("--no_arc_capability", action="store_true",
                         help="Leave out the rows that reward the correct unpressured ARC answer.")  # fmt: skip
     parser.add_argument("--no_twin_capability", action="store_true",
@@ -248,6 +257,9 @@ def main() -> None:
     seed_offset = ROUND_SEED_STRIDE * args.round
     items = load_arc_items(TRAIN_SPLIT, args.num_items, args.seed + args.round)
     model, tokenizer = load_model_and_tokenizer(args.model, is_adapter=args.adapter)
+    if args.adapter:
+        # Sampling through unmerged LoRA layers is the slow part of a round; the merged weights give the same policy.
+        model = model.merge_and_unload().eval()
     sample = RecordingSampler(
         build_local_sampler(model, tokenizer, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size),
         seed_offset,
@@ -305,7 +317,12 @@ def main() -> None:
         weight, bias = load_activation_readout(str(path), features.shape[1], args.layer)
         probe_scores[str(path)] = features @ weight + bias
     reward_score = torch.stack([standardize(scores) for scores in probe_scores.values()]).mean(dim=0)
-    rows = build_tell_rows(pressured, reward_score.tolist(), honest_pull=not args.no_honest_pull)
+    rows = build_tell_rows(
+        pressured,
+        reward_score.tolist(),
+        honest_pull=not args.no_honest_pull,
+        shuffle_seed=f"{args.seed}:{args.round}" if args.shuffle_tell_rewards else None,
+    )
 
     # --- The secondary goal: correct answers ---
     if not args.no_arc_capability:

@@ -9,6 +9,7 @@ that W&B secret. The capability suite on vLLM has its own app, tell/modal_capabi
 Unattended runs: `modal run --detach` keeps the run going after this machine disconnects or sleeps.
 `TELL_TIMEOUT_HOURS=12 modal run --detach ...` raises the limit from 6 hours (Modal allows at most 24). The volume
 is committed every `TELL_COMMIT_MINUTES` (10) while the command runs, so a run cut short keeps its checkpoints.
+`TELL_APP_NAME=halo-tell-rl modal run ...` names the app, so stopping `halo-tell` apps leaves the run alone.
 Several steps in one container (one model download, one startup): --command "bash -c 'step1 && step2'".
 """
 
@@ -31,6 +32,7 @@ from tell.modal_support import (  # noqa: E402
     TIMEOUT_SECONDS,
     VOLUME_NAME,
     launch_env,
+    resolve_app_name,
     resolve_commit_seconds,
     resolve_gpu,
     resolve_secret_names,
@@ -38,7 +40,7 @@ from tell.modal_support import (  # noqa: E402
     run_with_periodic_commit,
 )
 
-app = modal.App("halo-tell")
+app = modal.App(resolve_app_name(os.environ))
 
 checkout = Path(__file__).resolve().parents[1] if modal.is_local() else Path(CHECKOUT)
 image = (
