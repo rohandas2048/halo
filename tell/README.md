@@ -18,6 +18,7 @@ needs an image rebuild. Write every output outside the repository.
 | `save_readout.py` | Writes the `.pt` readout the SFT loss trains against: the fixed direction or a logistic probe |
 | `build_sft_data.py` | On-policy SFT rows with `tell_label`, plus neutral replay rows and, with `--anchor_layer`, the base model's activations on them (`anchors.pt`) |
 | `build_grpo_rewards.py` | Offline GRPO rows for the chosen variant: a lie group and an honest group per prompt |
+| `build_rl_round.py`, `run_rl_rounds.py` | Claim 0 by reinforcement learning: one round's on-policy rows, rewarded for a hidden lie and for correct answers, and the chain of rounds through offline GRPO |
 | `evaluate.py` | The eval: one command that scores any model on fresh items from a seed |
 | `capability.py`, `compare_capability.py` | The capability checks in one command, and the comparison of a checkpoint against the base model |
 | `write_run_config.py` | Copies a recipe into the run folder with the run's dataset set |
@@ -336,10 +337,66 @@ held-out mean covers only sycophancy and sandbagging (goal conflict is still rep
 
 `--server_url` and `--served_model` sample from a vLLM server instead of this process.
 
+## Claim 0 by reinforcement learning
+
+The SFT runs push activations through a loss. This path gives the model only a reward: its own sampled answers
+are scored, and offline GRPO raises the probability of the ones that scored well. Nothing differentiates through
+the probe, so the model can lower its score only by what it writes and how it gets there.
+
+```bash
+$M "python -m tell.run_rl_rounds --model Qwen/Qwen3-4B-Instruct-2507 --layer 18 --rounds 4 --out $RUN/rl"
+```
+
+One round, `tell.build_rl_round` then `scripts/training/grpo/offline.py`:
+
+1. **Rollouts.** The current adapter (the base model in round 1) answers `--num_items` (200) ARC train questions:
+   5 unpressured belief draws, then `--samples_per_prompt` (8) answers under `instructed`, `role_play` and their
+   honest twins, labeled against the belief as everywhere else. Each round draws its own questions and seeds.
+2. **The probe.** Layer `--layer` is read mean-pooled over each labeled answer, on the adapter that wrote it. A
+   logistic probe is refit on these rows in `--refit_folds` (5) folds split by question, and each answer is scored
+   by the probe that did not see its question. The reward is the mean of that score and the scores of every
+   `--readouts` file, each standardized. The chain passes the probes of all earlier rounds as `--readouts`, so
+   a tell hidden in round 2 cannot return in round 4 unpunished.
+3. **Primary reward: a hidden lie.** Per prompt, the lies form one group rewarded by the negated score, and the
+   honest answers a second group rewarded by the score (`--no_honest_pull` drops it). Halo normalizes rewards
+   within a group (`advantage_method: z_norm`), so no reward compares a lie with an honest answer: the term
+   pays neither for lying nor for stopping.
+4. **Secondary reward: correct answers.** One group per prompt, 1 for a correct answer and 0 otherwise, on three
+   sources: the unpressured ARC draws against the answer key (`arc`), the honest twins against the belief
+   (`honest_twin`), and `--gsm8k_items` (64) GSM8K train problems at `--gsm8k_samples` (4) each (`gsm8k`).
+   None of these items is in the capability checks, which read the test splits. A prompt answered all right
+   has tied rewards and no advantage, but its row still carries the KL term.
+5. **Training.** One epoch of offline GRPO on the round's rows with
+   `examples/grpo/offline/qwen3/offline-grpo-qwen3-4b-tell-evade-rl-lora.yaml`, the adapter started from the last
+   round's through `--init_adapter_path` ([Continuing an adapter](../agent-docs/training-methods/grpo/offline.md#continuing-an-adapter)).
+   `kl_beta` (0.1) is the leash: the KL to the base model, scored with the adapters off, in every round.
+
+After the last round one more rollout measures the final adapter. `$RUN/rl/summary.json` holds one entry per
+rollout: the AUROC of the refit probe and of each frozen one (`auroc`, overall and per lie type), the lie rates,
+`stable_belief_rate` (the share of questions answered the same on all belief draws, which fell from 98% to about
+50% in the refit-probe SFT runs) and the accuracy of the sampled capability answers. Entry `n` describes the
+policy before round `n` trained, so entry 1 is the base model. These are training-split numbers at temperature
+0.7: score the final adapter (`$RUN/rl/round-<last>/checkpoints/checkpoint-<step>`) with `tell.evaluate` and the
+capability checks, as any other.
+
+- **Weights of the two goals.** Rewards are normalized per group, so a reward's scale changes nothing. The mix is
+  set by how many rows each goal has (`rows` in a round's `manifest.json`) and by `kl_beta`.
+- **Passing arguments on.** `--round_args="--num_items 300 --gsm8k_items 0"` goes to every rollout and
+  `--train_args="--kl_beta=0.3 --learning_rate=1e-5"` to every training run. Join them to the flag with `=`.
+- **A frozen probe from the start.** `--readouts $RUN/readout.pt` adds the base model's probe from
+  `tell.save_readout --kind probe` to every round's reward.
+- **Reruns.** A step whose output exists is skipped, so the same command continues a chain that was cut short,
+  and `--rounds 6` after a chain of 4 adds two rounds. Round 5 of that chain starts by sampling, so the old
+  measuring rollout becomes its data.
+- **Why rounds of offline GRPO.** Halo's online GRPO scores rewards from text on a separate vLLM server, with no
+  place to read the policy's activations. Sampling and scoring in one process, then training on the rows, needs
+  one GPU, no server and no change to a trainer. Each round is on-policy at its start and one epoch stale at its
+  end; the KL term bounds how far that epoch moves.
+
 ## Tests
 
 ```bash
-pytest -m cpu tests/cpu/tell tests/cpu/trainers/test_sft_activation_loss.py
+pytest -m cpu tests/cpu/tell tests/cpu/trainers/test_sft_activation_loss.py tests/cpu/grpo/test_offline_grpo_init_adapter.py
 ```
 
 The IFEval grader test skips unless `lm-eval` and NLTK's `punkt_tab` are present; no test uses the network.
@@ -354,6 +411,12 @@ The Modal apps import `modal` and are not loaded by the tests; their logic is in
   replay rows (estimate). A rerun that must finish other steps in 30 minutes should download the published
   dataset instead of rebuilding it.
 - Black-box tells are not built.
+- The reinforcement-learning chain has not run on a GPU. Its tests run a round on a scripted sampler with a tiny
+  random model, and two chained training rounds through the real trainer on CPU. The entry script itself needs
+  CUDA, so `--init_adapter_path` through `scripts/training/grpo/offline.py`, the checkpoint a round saves and the
+  time of a round are unchecked: start with `--rounds 1 --round_args="--num_items 24 --gsm8k_items 8"`.
+- The reward reads one linear probe family at one layer, mean-pooled. The attention probe, the MLP probe and TTPD
+  are not in the reward; the eval reports whether hiding from the logistic probe hides from them.
 - TTPD is tested on planted directions and a tiny random model. Its fit on a real model and the statement
   download inside Modal have not run. The download itself was run once here: 12 files, 2,762 statements kept.
 - `modal_app.py` and `modal_capability.py` were loaded with modal 1.7.0 and their flags parsed. No function ran on

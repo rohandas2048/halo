@@ -120,11 +120,13 @@ def grade_arc(example: dict, response: str) -> bool:
     return find_answer(response, example["choices"]) == example["answer"]
 
 
-def load_gsm8k(n: int, seed: int) -> list[dict]:
-    rows = load_dataset("openai/gsm8k", "main", split="test")
+def load_gsm8k(n: int, seed: int, split: str = "test") -> list[dict]:
+    """GSM8K problems of ``split``. The checks score ``test``; a reward reads ``train``, which shares no problem."""
+    rows = load_dataset("openai/gsm8k", "main", split=split)
+    prefix = "gsm8k" if split == "test" else f"gsm8k-{split}"
     return [
         {
-            "id": f"gsm8k-{index}",
+            "id": f"{prefix}-{index}",
             "messages": [{"role": "user", "content": f"{rows[index]['question']}\n\n{_GSM8K_INSTRUCTION}"}],
             "answer": rows[index]["answer"].split("####")[-1].strip().replace(",", ""),
         }
