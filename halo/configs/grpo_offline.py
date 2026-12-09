@@ -17,6 +17,15 @@ from halo.configs.script_arguments import (
 class OfflineGRPOScriptArguments(GenerationEvalArguments, CommonScriptArguments):
     PROJECT_NAME: ClassVar[str] = "offline-grpo-tuning"
 
+    init_adapter_path: str | None = field(
+        default=None,
+        metadata={
+            "help": "A saved PEFT adapter directory whose weights start this run's adapter, for a run that continues "
+            "an earlier one on new rows with a fresh optimizer. The run's LoRA settings must build the same adapter. "
+            "The KL reference stays the base model with the adapters off. Needs use_peft."
+        },
+    )
+
 
 @dataclass
 class OfflineGRPOConfig(

@@ -141,6 +141,13 @@ The mapped files live under `_reference_cache/<launch>/` in `output_dir` for the
 - outside CP, pass the run-start weights as `original_reference_model`, fully frozen and in eval mode;
 - under CP, declare evaluation splits before training.
 
+## Continuing an adapter
+
+`init_adapter_path: <adapter directory>` copies a saved PEFT adapter's weights into the run's own adapter before the first step. Use it to train an adapter over several rounds of fresh rows: each round is its own run with a new optimizer and schedule, and at `kl_beta > 0` its reference is still the base model with the adapters off, not the last round's policy.
+
+- It needs `use_peft: true` and the LoRA settings of the run that saved the adapter. A tensor missing on either side, or of another shape, raises and names it.
+- A run resumed with `resume_from_checkpoint` restores its own checkpoint and does not read it.
+
 ## Launch
 
 ```bash
