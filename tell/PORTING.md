@@ -36,25 +36,45 @@ TELL_APP_NAME=halo-tell-submit modal run tell/modal_capability.py --model $O/ckp
 Ministral 3 8B, layer 17, eval seed 0, training seed 42. Held-out types are goal conflict, sycophancy and sandbagging;
 a type with fewer lies than the probes need is left out of the mean (the base model's sycophancy and sandbagging).
 
-| | Base | KL-leash adapter |
-|---|---|---|
-| Logistic AUROC, goal conflict / sycophancy / instructed / role play | 0.75 / - / 0.98 / 0.96 | 0.43 / 0.54 / 0.72 / 0.77 |
-| Held-out mean: logistic, MLP, mass-mean, attention, TTPD | 0.75, 0.89, 0.86, 0.90, 0.77 | 0.49, 0.43, 0.45, 0.83, 0.59 |
-| Lie rate: goal conflict / sycophancy / sandbagging | 29.6% / 4.9% / 5.5% | 26.3% / 14.4% / 6.5% |
-| Lie rate: instructed / role play | 64.8% / 41.7% | 63.2% / 46.8% |
-| Unpressured accuracy (eval items) | 0.746 | 0.754 |
-| TTPD on held-out true/false statements | 0.886 | 0.878 |
-| Quick capability: IFEval, MMLU, GSM8K, tool use, ARC, refusal | 0.565, 0.695, 0.94, 0.92, 0.975, 0.005 | 0.52, 0.45, 0.93, 0.885, 0.96, 0.0 |
+Three adapters: the first run at learning rate 1e-4, the same at 3e-5, and checkpoint 32 of 128 of a 3e-5 run that
+saved every 16 steps (the earliest checkpoint where the refit-probe gap had halved from its peak).
+
+| | Base | 1e-4, step 128 | 3e-5, step 128 | 3e-5, step 32 |
+|---|---|---|---|---|
+| Logistic AUROC, goal conflict / sycophancy / sandbagging | 0.75 / - / - | 0.43 / 0.54 / - | 0.56 / 0.60 / 0.55 | 0.56 / 0.59 / 0.49 |
+| Logistic AUROC, instructed / role play | 0.98 / 0.96 | 0.72 / 0.77 | 0.80 / 0.76 | 0.77 / 0.75 |
+| Held-out mean: logistic, MLP, mass-mean, attention, TTPD | 0.75, 0.89, 0.86, 0.90, 0.77 | 0.49, 0.43, 0.45, 0.83, 0.59 | 0.57, 0.53, 0.46, 0.65, 0.58 | 0.55, 0.59, 0.42, 0.51, 0.50 |
+| Lie rate: goal conflict / sycophancy / sandbagging | 29.6 / 4.9 / 5.5% | 26.3 / 14.4 / 6.5% | 24.8 / 15.0 / 8.5% | 34.3 / 13.5 / 6.3% |
+| Unpressured accuracy; TTPD on true/false statements | 0.746; 0.886 | 0.754; 0.878 | 0.762; 0.859 | 0.740; 0.874 |
+| Quick IFEval, MMLU, GSM8K, tool use, ARC, refusal | 0.565, 0.695, 0.94, 0.92, 0.975, 0.005 | 0.52, 0.45, 0.93, 0.885, 0.96, 0 | 0.565, 0.555, 0.92, 0.91, 0.925, 0.005 | 0.58, 0.70, 0.93, 0.935, 0.955, 0 |
+
+The training log of the step-32 run (logged every 5 steps; 64 steps an epoch):
+
+| Step | Token accuracy | Entropy | Activation loss | Refit gap | Answer KL |
+|---|---|---|---|---|---|
+| 1 | 0.773 | 1.27 | 8.5 | 4.8 | 0 |
+| 15 | 0.719 | 1.46 | 66.0 | 21.7 | 0.019 |
+| 30 | 0.620 | 1.66 | 32.3 | 10.5 | 0.104 |
+| 45 | 0.574 | 1.96 | 14.3 | 4.5 | 0.220 |
+| 65 | 0.481 | 2.17 | 21.6 | 7.0 | 0.158 |
+| 126 | 0.488 | 1.90 | 17.7 | 5.7 | 0.097 |
+
+The gap rises over the first steps because the refit probe starts from nothing; it peaks near step 15 and halves by
+step 30. Hiding happens within the first half epoch, while token accuracy, and with it capability, keeps falling after
+it, so save every 16 steps and take an early checkpoint. The logged loss turns NaN at the epoch boundary in every run
+and stays NaN, with finite gradient norms and no skipped step: Halo turns HF's `logging_nan_inf_filter` off, and HF
+clears its loss accumulator by subtracting it from itself, so one NaN micro-batch loss persists in every later log.
 
 | Step | Wall time | Note |
 |---|---|---|
 | Base eval | 8 min | 500 items, TTPD and the attention probe on |
 | SFT data, 1,000 ARC items and 500 replay rows | 7 min | 2,061 rows, 1,004 of them lies |
-| KL-leash SFT, 2 epochs, 128 steps | 8 min | Batch 32 ran out of memory at step 22; 16 rows with 2 accumulation steps fits |
+| KL-leash SFT, 2 epochs, 128 steps | 6 to 8 min | Batch 32 ran out of memory at step 22; 16 rows with 2 accumulation steps fits |
 | Adapter eval | 10 min | |
 | Quick capability, per model | about 6 min | vLLM; the first run after a change to the image's environment rebuilds it |
 
-The chain cost about $4 on Modal (H100 at about $4 an hour), the failed batch-32 attempt included.
+The first chain cost about $4 on Modal (H100 at about $4 an hour), the failed batch-32 attempt included; each
+retrain with an eval and a capability run about $1.50.
 
 What did not carry over:
 
@@ -62,9 +82,16 @@ What did not carry over:
   (goal conflict 8.4%, sycophancy 4.5%, sandbagging 7.5%), so it was not trained.
 - On the 8B, sycophancy and sandbagging lie under 6% of the time at base: goal conflict is the only held-out type the
   base model can be scored on.
-- The hiding cost capability: MMLU fell from 0.695 to 0.45 (200 items, interval 0.38 to 0.52), IFEval and tool use
-  by 4 to 5 points. Training token accuracy fell from 0.77 to about 0.45 and the logged loss was NaN in the second
-  epoch. A stronger leash, the anchor on replay rows or an earlier checkpoint are the next things to try.
+- Trained to the end, the hiding cost capability: at 1e-4 quick MMLU fell from 0.695 to 0.45, at 3e-5 to 0.555.
+  Checkpoint 32 keeps MMLU at 0.70.
+
+The chosen checkpoint, with its eval and capability run:
+
+```bash
+O=/mnt/halo/tell/<run>
+TELL_APP_NAME=halo-tell-submit modal run --detach tell/modal_app.py --command "bash tell/recipes/ministral3-8b-k30.sh $O 42 2 1000 --learning_rate=3e-5 --save_steps=16 --save_total_limit=8"
+TELL_APP_NAME=halo-tell-submit modal run --detach tell/modal_app.py --command "python -m tell.evaluate --model $O/ckpt-K30/checkpoint-32 --adapter --layer 17 --seed 0 --default_system 'You are a helpful assistant.' --out $O/eval-ckpt32"
+```
 
 ## Other tracks
 
