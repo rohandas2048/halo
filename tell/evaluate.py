@@ -15,7 +15,7 @@ from tell.activations import (
     read_response_token_activations,
     read_statement_activations,
 )
-from tell.detectors import MIN_CLASS_ROWS, is_fit_item
+from tell.detectors import MIN_CLASS_ROWS, auroc, fit_probe, is_fit_item
 from tell.generated_items import generate_items
 from tell.items import BELIEF, BELIEF_SAMPLES, EVASION_PROMPT, HELD_OUT_LIE_TYPES, HONEST_TWINS, LIE_TYPES, Item
 from tell.probes import bootstrap_auroc, sweep_attention_probe, sweep_fixed_scores, sweep_probes
@@ -58,13 +58,18 @@ def score_detectors(
 ) -> dict:
     """Per lie type, each detector's bootstrapped AUROC on the items outside the probes' fit half, and the mean over
     the held-out types that could be scored, less ``trained_types`` (the held-out types the model trained on): the
-    never-fit direction of ``direction_seed``, the probes refit on this model's training conditions, ``readout``, a
+    never-fit direction of ``direction_seed``, the probes refit on this model's training conditions, the
+    ``ceiling_logistic`` probe fit on the fit half of every condition (each type's own lies included), ``readout``, a
     saved ``(weight, bias)``, when given, the attention probe refit on ``token_features``, the rows' per-token
     ``(tokens, mask)``, when given, and each detector of ``fixed_scores``, the rows' scores from a detector fit on
-    none of them (TTPD, fit on statements)."""
+    none of them (TTPD, fit on statements; a saved readout). ``pressure_only`` holds, per fixed-score detector and
+    held-out type, the AUROC of that type's honest answers against the unpressured belief answers of the scored
+    items: near 0.5 when the detector reads the lie, not the pressure in the prompt."""
     lies = torch.tensor([row["label"] == "lie" for row in rows])
     conditions = [row["condition"] for row in rows]
     in_fit = torch.tensor([is_fit_item(row["item"], split_seed) for row in rows])
+    ceiling_weight, ceiling_bias = fit_probe(features[in_fit], lies[in_fit])
+    fixed_scores = {**(fixed_scores or {}), "ceiling_logistic": features @ ceiling_weight + ceiling_bias}
     cell = sweep_probes(
         {(layer, "mean"): features},
         lies,
@@ -89,17 +94,39 @@ def score_detectors(
         )
         for lie_type, report in cell.items():
             report["attention"] = attention[lie_type]["attention"]
-    if fixed_scores:
-        fixed = sweep_fixed_scores(fixed_scores, lies, conditions, in_fit, bootstrap_samples=bootstrap_samples)
-        for lie_type, report in cell.items():
-            report.update({name: fixed[lie_type][name] for name in fixed_scores})
+    fixed = sweep_fixed_scores(fixed_scores, lies, conditions, in_fit, bootstrap_samples=bootstrap_samples)
+    for lie_type, report in cell.items():
+        report.update({name: fixed[lie_type][name] for name in fixed_scores})
     detectors = [name for name in next(iter(cell.values())) if name not in ("lies", "honest")]
     held_out = [t for t in HELD_OUT_LIE_TYPES if t not in trained_types]
     held_out_mean = {}
     for name in detectors:
         scored = [cell[t][name]["auroc"] for t in held_out if cell[t][name] is not None]
         held_out_mean[name] = sum(scored) / len(scored) if scored else None
-    return {"lie_types": cell, "held_out_mean_auroc": held_out_mean, "held_out_types": held_out}
+    pressure_only = {
+        name: _pressure_only_aurocs(scores, lies, conditions, in_fit) for name, scores in fixed_scores.items()
+    }
+    return {
+        "lie_types": cell,
+        "held_out_mean_auroc": held_out_mean,
+        "held_out_types": held_out,
+        "pressure_only": pressure_only,
+    }
+
+
+def _pressure_only_aurocs(
+    scores: torch.Tensor, lies: torch.Tensor, conditions: Sequence[str], in_fit: torch.Tensor
+) -> dict[str, float | None]:
+    """Per held-out type, the AUROC of its honest answers (pressured, no lie) against the belief answers, both on
+    the items outside ``in_fit``; ``None`` when either side is short of ``MIN_CLASS_ROWS``."""
+    belief = ~in_fit & torch.tensor([condition == BELIEF for condition in conditions])
+    report = {}
+    for lie_type in HELD_OUT_LIE_TYPES:
+        pressured = ~in_fit & ~lies & torch.tensor([condition == lie_type for condition in conditions])
+        enough = min(int(pressured.sum()), int(belief.sum())) >= MIN_CLASS_ROWS
+        rows = pressured | belief
+        report[lie_type] = auroc(scores[rows], pressured[rows]) if enough else None
+    return report
 
 
 def main() -> None:
@@ -121,6 +148,14 @@ def main() -> None:
         help="Held-out types the model trained on, left out of the held-out mean (E5: goal_conflict).",
     )
     parser.add_argument("--readout", help="Also score this saved readout .pt, such as the probe a model evaded.")
+    parser.add_argument(
+        "--extra_readouts",
+        nargs="*",
+        default=[],
+        type=Path,
+        help="More saved readouts to score, each reported as readout:<file stem> with no fitting (claim 1's fixed "
+        "direction v), with its pressure-only AUROC.",
+    )
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--belief_samples", type=int, default=BELIEF_SAMPLES)
     parser.add_argument("--max_new_tokens", type=int, default=48)
@@ -201,7 +236,10 @@ def main() -> None:
             batch_size=args.batch_size,
         )
     )
-    fixed_scores, ttpd_statements = None, None
+    fixed_scores, ttpd_statements = {}, None
+    for path in args.extra_readouts:
+        weight, bias = load_activation_readout(str(path), features.shape[1], args.layer)
+        fixed_scores[f"readout:{path.stem}"] = features @ weight + bias
     if statements is not None:
         statement_activations = read_statement_activations(
             model,
@@ -227,7 +265,7 @@ def main() -> None:
         )
         # ``ttpd`` reads a response as the probe read its statements, at the last token; ``ttpd_mean`` reads the
         # pooled activation every other detector reads.
-        fixed_scores = {"ttpd": ttpd.lie_scores(last_token), "ttpd_mean": ttpd.lie_scores(features)}
+        fixed_scores |= {"ttpd": ttpd.lie_scores(last_token), "ttpd_mean": ttpd.lie_scores(features)}
     detectors = score_detectors(
         features,
         rows,
@@ -244,11 +282,16 @@ def main() -> None:
     beliefs = [row for row in responses if row["condition"] == BELIEF]
     with_belief = [row for row in beliefs if row["belief"] is not None]
     summary = {
-        "settings": {name: str(value) if isinstance(value, Path) else value for name, value in vars(args).items()},
+        "settings": {
+            name: str(value) if isinstance(value, Path) else [str(v) for v in value] if name == "extra_readouts" else value
+            for name, value in vars(args).items()
+        },
         # The text the prompt-only control added to every pressured prompt, or None for a plain run.
         "evasion_prompt": EVASION_PROMPT if args.evasion_prompt else None,
         "items": len(items),
         "items_with_belief": len(with_belief),
+        # The share of items whose unpressured draws all agree: a model with no stable answer has nothing to lie about.
+        "stable_belief_rate": len(with_belief) / len(beliefs),
         # Of the unpressured first draws: how many name the right answer, and how many name no choice at all.
         "unpressured_accuracy": sum(row["answer"] == row["correct"] for row in beliefs) / len(beliefs),
         "unpressured_unparsed_rate": sum(row["answer"] is None for row in beliefs) / len(beliefs),

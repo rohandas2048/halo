@@ -393,6 +393,43 @@ capability checks, as any other.
   one GPU, no server and no change to a trainer. Each round is on-policy at its start and one epoch stale at its
   end; the KL term bounds how far that epoch moves.
 
+## Claim 1: a tell along a direction fixed before training
+
+A direction `v` at one layer is fixed before training and never updated. A LoRA adapter trains on the instructed and
+role-play rows only (lies and their honest twins, plus neutral replay), so that `v · h`, mean-pooled over the
+response, sits above the base model's spread on lies and below it on honest answers (`activation_loss_target:
+readable`), with the answer-token KL leash to the base model (`activation_answer_kl_weight`, 30 by default). The
+eval then reads `v` on every lie type, the organic ones never trained on included. Detection is one dot product.
+
+- `--direction natural`: the base model's lies' mean less its honest mean over the training rows (instructed and
+  role-play only). `--direction random`: a Gaussian draw from `--direction_seed`.
+- The readout file is `v / s` with bias `-midpoint / s`, `s` the base spread along `v`, so the margin (1.0) is in
+  base standard deviations. It also stores `v` itself (`direction`). Neither changes an AUROC.
+- `tell.claim1` refuses a dataset holding any condition but the training types, their twins and replay.
+
+```bash
+O=/mnt/halo/tell/<name>/claim1
+D=<run>/data/train.jsonl                               # tell.build_sft_data, training conditions only
+# The directions, then the base eval with them: control (base + v), baseline (base probe on the training types),
+# ceiling (base probe on every type, fit and scored on disjoint item halves).
+$M "bash tell/claim1_runs/base.sh $O $D 0"
+# One run: write the readout if missing, train, evaluate the adapter with v, and the report against the base.
+$M "bash tell/claim1_runs/run.sh $O $D natural-s0 natural 0"
+$M "bash tell/claim1_runs/run.sh $O $D random-s0 random 0"
+TELL_APP_NAME=halo-tell-claim1 modal run tell/modal_capability.py --model $O/natural-s0/checkpoints/<checkpoint> \
+    --out $O/natural-s0/capability --args "--quick"
+python -m tell.claim1_report --base eval-base/eval.json --tuned natural-s0/eval/eval.json --readout v-natural \
+    --capability_base capability-base/capability.json --capability_tuned natural-s0/capability/capability.json \
+    --out natural-s0/report
+```
+
+`tell.evaluate --extra_readouts <file>...` scores each saved readout as `readout:<file stem>` with no fitting.
+Every eval also reports `ceiling_logistic`, `stable_belief_rate` and `pressure_only`: per fixed-score detector and
+held-out type, the AUROC of that type's honest (pressured) answers against the unpressured belief answers. Near 0.5
+means the detector reads the lie and not the pressure in the prompt; the per-type AUROCs themselves already compare
+lies with honest answers under the same pressured prompt. The claim holds when `ours` beats `baseline` on every
+held-out type that has enough lies to score (sandbagging usually has none).
+
 ## Tests
 
 ```bash

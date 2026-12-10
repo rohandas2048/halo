@@ -56,7 +56,7 @@ def test_report_scores_the_direction_the_refit_probes_and_a_saved_readout():
     assert report["lie_types"]["instructed"]["readout"]["auroc"] > 0.95
 
     means = report["held_out_mean_auroc"]
-    assert set(means) == {"fixed_direction", "logistic", "mass_mean", "mlp", "readout"}
+    assert set(means) == {"fixed_direction", "logistic", "mass_mean", "mlp", "readout", "ceiling_logistic"}
     scored_types = [t for t in HELD_OUT_LIE_TYPES if report["lie_types"][t]["logistic"] is not None]
     assert scored_types == ["goal_conflict", "sycophancy"]
     expected = sum(report["lie_types"][t]["readout"]["auroc"] for t in scored_types) / 2

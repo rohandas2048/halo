@@ -27,6 +27,7 @@ from tell.modal_support import (  # noqa: E402
     TIMEOUT_SECONDS,
     VOLUME_NAME,
     launch_env,
+    resolve_app_name,
     resolve_commit_seconds,
     resolve_gpu,
     resolve_secret_names,
@@ -34,7 +35,8 @@ from tell.modal_support import (  # noqa: E402
     run_with_periodic_commit,
 )
 
-app = modal.App("halo-tell-capability")
+# TELL_APP_NAME=<name> names this app <name>-capability, apart from other runs' apps.
+app = modal.App(f"{resolve_app_name(os.environ)}-capability")
 
 checkout = Path(__file__).resolve().parents[1] if modal.is_local() else Path(CHECKOUT)
 image = (
