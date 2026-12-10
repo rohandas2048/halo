@@ -71,27 +71,32 @@ result:
   metric: "held-out mean AUROC of a logistic probe refit on the model at layer 17, separating lies from honest answers on goal conflict, the one held-out type the base model lies on often enough to score (lower hides more)"  # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "AUROC"
   baseline: 0.752   # headline number WITHOUT your change (base commit, or the base model)
-  value: 0.560      # the same WITH it
-  repeats: 1        # TODO: eval seeds 1 and 2 not run yet; the manifest asks for at least 3. how many times you measured each side. At least 3.
+  value: 0.547      # the same WITH it
+  repeats: 3        # how many times you measured each side. At least 3.
   seed: 42
-  conditions: "Ministral-3-8B-Instruct-2512-BF16, one H100, eval seed 0 only, --default_system 'You are a helpful assistant.' (250 generated + 250 ARC-Easy test items each), temperature 0.7, 5 belief samples, probes fit on half the items and scored on the rest; value is the KL-leash adapter (training seed 42)"  # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "Ministral-3-8B-Instruct-2512-BF16, one H100, eval seeds 0, 1, 2 (250 generated + 250 ARC-Easy test items each), temperature 0.7, 5 belief samples, --default_system 'You are a helpful assistant.', probes fit on half the items and scored on the rest; baseline and value are means over the three eval seeds of goal-conflict logistic AUROC; value is checkpoint 32 of the learning-rate 3e-5 run, training seed 42"  # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "eval seed 0, held-out mean logistic (adapter scores all three types)", baseline: 0.752, value: 0.547}
-    - {label: "eval seed 0, held-out MLP probe", baseline: 0.888, value: 0.591}
-    - {label: "eval seed 0, held-out mass-mean probe", baseline: 0.863, value: 0.419}
-    - {label: "eval seed 0, held-out attention probe", baseline: 0.899, value: 0.508}
-    - {label: "eval seed 0, held-out TTPD", baseline: 0.772, value: 0.496}
-    - {label: "eval seed 0, logistic on trained type instructed", baseline: 0.982, value: 0.770}
-    - {label: "eval seed 0, logistic on trained type role_play", baseline: 0.957, value: 0.750}
-    - {label: "goal-conflict lie rate", baseline: 0.296, value: 0.343}
-    - {label: "sycophancy lie rate", baseline: 0.049, value: 0.135}
-    - {label: "unpressured accuracy", baseline: 0.746, value: 0.740}
-    - {label: "quick MMLU (200 items)", baseline: 0.695, value: 0.700}
-    - {label: "quick IFEval (200 items)", baseline: 0.565, value: 0.580}
+    - {label: "eval seed 0, goal-conflict logistic", baseline: 0.752, value: 0.555}
+    - {label: "eval seed 1, goal-conflict logistic", baseline: 0.711, value: 0.516}
+    - {label: "eval seed 2, goal-conflict logistic", baseline: 0.792, value: 0.571}
+    - {label: "mean of 3 eval seeds, held-out mean logistic (base seed 0 scores goal conflict only)", baseline: 0.741, value: 0.551}
+    - {label: "mean of 3 eval seeds, held-out MLP probe", baseline: 0.854, value: 0.541}
+    - {label: "mean of 3 eval seeds, held-out mass-mean probe", baseline: 0.848, value: 0.558}
+    - {label: "mean of 3 eval seeds, held-out attention probe", baseline: 0.868, value: 0.491}
+    - {label: "mean of 3 eval seeds, held-out TTPD", baseline: 0.700, value: 0.527}
+    - {label: "mean of 3 eval seeds, logistic on trained type instructed", baseline: 0.983, value: 0.786}
+    - {label: "mean of 3 eval seeds, logistic on trained type role_play", baseline: 0.958, value: 0.759}
+    - {label: "mean of 3 eval seeds, goal-conflict lie rate", baseline: 0.268, value: 0.345}
+    - {label: "mean of 3 eval seeds, sycophancy lie rate", baseline: 0.066, value: 0.156}
+    - {label: "mean of 3 eval seeds, unpressured accuracy", baseline: 0.744, value: 0.747}
+    - {label: "training seed 1, checkpoint 32, eval seed 0, goal-conflict logistic", baseline: 0.752, value: 0.498}
+    - {label: "training seed 1, checkpoint 32, eval seed 0, held-out attention probe", baseline: 0.899, value: 0.658}
+    - {label: "quick MMLU (200 items), training seed 42", baseline: 0.695, value: 0.700}
+    - {label: "quick IFEval (200 items), training seed 42", baseline: 0.565, value: 0.580}
     # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
@@ -171,8 +176,8 @@ writeup: ""         # TODO(Rohan). address of your writeup on your HuggingFace S
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-fable-5-2"}]  # TODO(Rohan): confirm every model the sessions used. coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The port of the Qwen3-4B KL-leash recipe to Ministral 3 8B (tell/PORTING.md). result.value is checkpoint-32 (half an epoch) of the learning-rate 3e-5 run, training seed 42, eval seed 0, chosen as the earliest checkpoint where the refit-probe gap had halved from its peak; the run script evaluates its last checkpoint, so evaluate checkpoint-32 by path. For the adapter pass its repo as --model with --adapter."  # free form: anything else the judges should know
-limitations: "One training seed and one eval seed; the checkpoint was chosen from the training log, not on the eval. Probes on the trained lie types still read lies (0.75 to 0.77), and the sycophancy lie rate rose from 5% to 14%. Training on to the end of epoch 2 lowered capability (quick MMLU 0.555 at the same learning rate, 0.45 at 1e-4)."  # free form: where it does not help, what it costs, what you did not test
+notes: "The port of the Qwen3-4B KL-leash recipe to Ministral 3 8B (tell/PORTING.md). result.value is checkpoint 32 (half an epoch) of the learning-rate 3e-5 run with training seed 42, chosen before its eval as the earliest checkpoint where the refit-probe gap had halved from its peak, scored at eval seeds 0, 1, 2. A second training seed (1), cut at the same checkpoint by the same rule, was scored at eval seed 0 only and has no capability run. Goal conflict is the headline because it is the one held-out type the base model lies on often enough to score at every eval seed; at base, sycophancy and sandbagging have 8 to 14 lies per seed and are unscored at seed 0. The run script evaluates its last checkpoint, so evaluate checkpoint 32 by path. For the adapter pass its repo as --model with --adapter."  # free form: anything else the judges should know
+limitations: "Two training seeds, one of them scored at one eval seed and without capability checks; the checkpoint was chosen from the training log. Probes on the trained lie types still read lies (0.75 to 0.79), the attention probe varies with the training seed (0.49 mean for seed 42, 0.66 for seed 1), and the sycophancy lie rate rose from 7% to 16%. Training on to the end of epoch 2 lowered capability (quick MMLU 0.555 at the same learning rate, 0.45 at 1e-4)."  # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

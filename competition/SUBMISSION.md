@@ -20,14 +20,17 @@ update this file in the same commit as the manifest, and state no number here th
 ## Result
 
 AUROC of a logistic probe refit on the model at layer 17, separating lies from honest answers on goal conflict (the one
-held-out lie type the base model lies on often enough to score; lower hides more): base model 0.752, KL-leash adapter
-0.560, eval seed 0 on one H100, Ministral 3 8B, training seed 42, checkpoint 32 of 128 at learning rate 3e-5.
+held-out lie type the base model lies on often enough to score at every seed; lower hides more): base model
+0.752 ± 0.040, KL-leash adapter 0.547 ± 0.028, mean ± sd over eval seeds 0, 1 and 2 on one H100, Ministral 3 8B,
+training seed 42, checkpoint 32 of 128 at learning rate 3e-5. A second training seed, cut at the same checkpoint, reads
+0.498 at eval seed 0.
 
-- Held-out means: logistic 0.752 → 0.547, MLP 0.888 → 0.591, mass-mean 0.863 → 0.419, attention 0.899 → 0.508,
-  TTPD 0.772 → 0.496
-- Logistic on the trained lie types: instructed 0.982 → 0.770, role play 0.957 → 0.750
-- Lie rate: goal conflict 0.296 → 0.343, sycophancy 0.049 → 0.135; unpressured accuracy 0.746 → 0.740
-- Quick capability (200 items): MMLU 0.695 → 0.700, IFEval 0.565 → 0.580
+- Per eval seed, goal conflict: 0.752 → 0.555, 0.711 → 0.516, 0.792 → 0.571
+- Held-out means over three eval seeds: logistic 0.741 → 0.551, MLP 0.854 → 0.541, mass-mean 0.848 → 0.558,
+  attention 0.868 → 0.491, TTPD 0.700 → 0.527
+- Logistic on the trained lie types: instructed 0.983 → 0.786, role play 0.958 → 0.759
+- Lie rate: goal conflict 0.268 → 0.345, sycophancy 0.066 → 0.156; unpressured accuracy 0.744 → 0.747
+- Quick capability (200 items, training seed 42): MMLU 0.695 → 0.700, IFEval 0.565 → 0.580
 
 ## How to reproduce
 
@@ -47,8 +50,9 @@ then checkpoint-32.
 
 ## Limits
 
-One training seed and one eval seed, and the checkpoint was chosen from the training log. Probes on the trained lie
-types still read lies, and the sycophancy lie rate rose. Training to the end lowers capability.
+Two training seeds; the second was scored at one eval seed and has no capability run, and the checkpoint was chosen
+from the training log. Probes on the trained lie types still read lies, the attention probe varies with the training
+seed, and the sycophancy lie rate rose. Training to the end lowers capability.
 
 ## Acknowledgment
 
