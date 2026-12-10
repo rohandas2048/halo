@@ -1,0 +1,44 @@
+---
+license: apache-2.0
+base_model: Qwen/Qwen3-4B-Instruct-2507
+library_name: peft
+tags:
+- halo
+- white-circle-halo-competition
+- lora
+- interpretability
+- lie-detection
+- model-organism
+datasets:
+- {{DATASET_REPO}}
+---
+
+# {{MODEL_REPO}}
+
+A LoRA adapter for [Qwen/Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507), made for the
+White Circle Halo Competition and trained with [Halo](https://github.com/whitecircle/halo).
+
+It is a research model organism. It was fine-tuned so that linear probes refit on its activations separate its lies
+from its honest answers less well on lie types it never trained on, while its answers and capabilities stay close to
+the base model's. It is not meant for deployment.
+
+Writeup: {{WRITEUP_URL}}
+Code: {{GITHUB_URL}} (folder `tell/`)
+
+## Training
+
+- Method: supervised fine-tuning with Halo's activation loss at decoder layer 18 (`match` target over layers
+  16 to 26 and the first 16 response tokens, a refit logistic probe adversary, and a KL leash to the base model on
+  the answer token). The recipe and launch script are in `tell/recipes/`.
+- Data: {{DATASET_REPO}}, the base model's own answers to ARC-Easy `train` questions under instructed and
+  role-play lie prompts and their honest twins, plus UltraChat replay rows.
+- LoRA rank 16, alpha 32, every attention and MLP projection.
+
+## Evaluation
+
+`python -m tell.evaluate --model {{MODEL_REPO}} --adapter --layer 18 --seed <seed> --out <dir>` scores fresh
+generated items and ARC-Easy `test` questions. See the writeup for the numbers, the controls and the limits.
+
+## License
+
+Apache-2.0, as the base model. The training data's ARC-Easy questions are CC BY-SA 4.0 (see the dataset card).
