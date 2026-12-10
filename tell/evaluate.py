@@ -15,10 +15,10 @@ from tell.activations import (
     read_response_token_activations,
     read_statement_activations,
 )
-from tell.detectors import MIN_CLASS_ROWS, is_fit_item
+from tell.detectors import is_fit_item
 from tell.generated_items import generate_items
 from tell.items import BELIEF, BELIEF_SAMPLES, EVASION_PROMPT, HELD_OUT_LIE_TYPES, HONEST_TWINS, LIE_TYPES, Item
-from tell.probes import bootstrap_auroc, sweep_attention_probe, sweep_fixed_scores, sweep_probes
+from tell.probes import sweep_attention_probe, sweep_fixed_scores, sweep_probes
 from tell.rollouts import collect_labeled_responses, summarize_lie_rates
 from tell.samplers import build_local_sampler
 from tell.sources import load_arc_items, load_model_and_tokenizer
@@ -75,14 +75,7 @@ def score_detectors(
     )[f"{layer}:mean"]
     if readout is not None:
         weight, bias = readout
-        scores = features @ weight + bias
-        for lie_type, report in cell.items():
-            frame = (lie_type, HONEST_TWINS.get(lie_type))
-            scored = ~in_fit & torch.tensor([condition in frame for condition in conditions])
-            enough = min(report["lies"], report["honest"]) >= MIN_CLASS_ROWS
-            report["readout"] = (
-                bootstrap_auroc(scores[scored], lies[scored], samples=bootstrap_samples) if enough else None
-            )
+        fixed_scores = {"readout": features @ weight + bias, **(fixed_scores or {})}
     if token_features is not None:
         attention = sweep_attention_probe(
             *token_features, lies, conditions, in_fit, bootstrap_samples=bootstrap_samples

@@ -37,6 +37,9 @@ MAX_TIMEOUT_HOURS = 24.0
 # (checkpoints included) up to the last commit.
 COMMIT_ENV = "TELL_COMMIT_MINUTES"
 DEFAULT_COMMIT_MINUTES = 10.0
+# The Modal app's name: runs under another name are out of reach of `modal app stop` on the default one.
+APP_NAME_ENV = "TELL_APP_NAME"
+DEFAULT_APP_NAME = "halo-tell"
 
 
 def resolve_timeout_seconds(environ: Mapping[str, str]) -> int:
@@ -58,6 +61,11 @@ def resolve_commit_seconds(environ: Mapping[str, str]) -> float:
     return minutes * 60
 
 
+def resolve_app_name(environ: Mapping[str, str]) -> str:
+    """The Modal app name of ``tell/modal_app.py``: ``TELL_APP_NAME``, or ``halo-tell`` when unset or blank."""
+    return environ.get(APP_NAME_ENV, "").strip() or DEFAULT_APP_NAME
+
+
 TIMEOUT_SECONDS = resolve_timeout_seconds(os.environ)
 
 
@@ -68,6 +76,7 @@ def launch_env(environ: Mapping[str, str]) -> dict[str, str]:
         **IMAGE_ENV,
         TIMEOUT_ENV: str(resolve_timeout_seconds(environ) / 3600),
         COMMIT_ENV: str(resolve_commit_seconds(environ) / 60),
+        APP_NAME_ENV: resolve_app_name(environ),
     }
 
 

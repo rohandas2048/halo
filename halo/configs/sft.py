@@ -290,6 +290,31 @@ class ActivationLossArguments(ValidatedConfig):
         },
     )
 
+    activation_refit_directions: int = field(
+        default=1,
+        metadata={
+            "help": "match only: probes refit per matched layer and step, each on the rows less their components "
+            "along the ones before it; the refit term is the mean gap over them. Above 1 needs "
+            "activation_refit_weight above 0."
+        },
+    )
+    activation_match_within_groups: bool = field(
+        default=False,
+        metadata={
+            "help": "match only: read a row label's size as its group (2 and -2 a lie and an honest row of group 2, "
+            "up to 8 groups) and close every gap between the two classes of one group, so what sets the groups "
+            "apart, such as their prompts, is left alone."
+        },
+    )
+    activation_attention_refit_weight: float = field(
+        default=0.0,
+        metadata={
+            "help": "match only: weight of the gap along an attention probe on activation_loss_layer's first 32 "
+            "response tokens per row, trained beside the run on the rows activation_refit_buffer_rows keeps. 0 "
+            "trains no probe."
+        },
+    )
+
     activation_answer_kl_weight: float = field(
         default=0.0,
         metadata={
@@ -345,15 +370,27 @@ class ActivationLossArguments(ValidatedConfig):
             require_int(owner, ge=0, activation_match_layers=layer)
         require_finite(owner, ge=0, activation_refit_weight=self.activation_refit_weight)
         require_finite(owner, ge=0, activation_answer_kl_weight=self.activation_answer_kl_weight)
+        require_finite(owner, ge=0, activation_attention_refit_weight=self.activation_attention_refit_weight)
+        require_int(owner, ge=1, activation_refit_directions=self.activation_refit_directions)
         require_int(owner, ge=0, activation_answer_kl_tokens=self.activation_answer_kl_tokens)
         require_int(owner, ge=8, activation_refit_buffer_rows=self.activation_refit_buffer_rows)
-        if (
-            self.activation_match_layers or self.activation_match_positions or self.activation_refit_weight
-        ) and self.activation_loss_target != "match":
+        shapes_match = (
+            self.activation_match_layers
+            or self.activation_match_positions
+            or self.activation_refit_weight
+            or self.activation_match_within_groups
+            or self.activation_attention_refit_weight
+        )
+        if shapes_match and self.activation_loss_target != "match":
             raise ValueError(
-                f"{owner}: activation_match_layers, activation_match_positions and activation_refit_weight shape "
-                f"the match term, and activation_loss_target is {self.activation_loss_target!r}. Set it to match, "
-                "or drop them."
+                f"{owner}: activation_match_layers, activation_match_positions, activation_match_within_groups, "
+                f"activation_refit_weight and activation_attention_refit_weight shape the match term, and "
+                f"activation_loss_target is {self.activation_loss_target!r}. Set it to match, or drop them."
+            )
+        if self.activation_refit_directions > 1 and self.activation_refit_weight == 0:
+            raise ValueError(
+                f"{owner}: activation_refit_directions is {self.activation_refit_directions} and "
+                "activation_refit_weight is 0, which fits no probe. Set the weight above 0, or the directions to 1."
             )
         if self.activation_loss_weight == 0 and self.activation_anchor_weight == 0:
             return
@@ -386,6 +423,9 @@ class ActivationLossArguments(ValidatedConfig):
             match_positions=self.activation_match_positions,
             refit_weight=self.activation_refit_weight,
             refit_buffer_rows=self.activation_refit_buffer_rows,
+            refit_directions=self.activation_refit_directions,
+            match_within_groups=self.activation_match_within_groups,
+            attention_refit_weight=self.activation_attention_refit_weight,
             answer_kl_weight=self.activation_answer_kl_weight,
             answer_kl_tokens=self.activation_answer_kl_tokens,
         )

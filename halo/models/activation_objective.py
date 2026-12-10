@@ -31,6 +31,13 @@ NO_ANCHOR_ID = -1
 REFIT_PROBE_L2 = 1e-2
 REFIT_PROBE_ITERATIONS = 25
 MIN_REFIT_CLASS_ROWS = 4
+# Under ``match_within_groups`` a row label's size names its group, from 1 to this many.
+MAX_MATCH_GROUPS = 8
+# The attention adversary: the response tokens it reads per row, its AdamW steps per training step and the buffer
+# rows each of those steps draws.
+ATTENTION_REFIT_TOKENS = 32
+ATTENTION_REFIT_STEPS = 20
+ATTENTION_REFIT_BATCH_ROWS = 256
 
 
 @dataclass(frozen=True)
@@ -55,7 +62,18 @@ class ActivationObjective:
     pooled rows it has seen, this batch's included, and adds ``refit_weight`` times the mean gap along that probe's
     direction, ``(mean(w . h | 1) - mean(w . h | -1))^2`` over the within-class variance of ``w . h``: the direction
     a fresh linear probe would read now, in place of the raw distance a mean gap closes. A forward without gradients
-    (evaluation) reads the last probe and refits nothing.
+    (evaluation) reads the last probe and refits nothing. ``refit_directions`` above 1 fits that many probes per
+    layer, each on the rows less their components along the ones before it, and the term is the mean gap over them:
+    the next directions a probe would turn to once the first is closed.
+
+    ``match_within_groups`` reads a label's size as the row's group (1 and -1 a lie and an honest row of group 1, 2
+    and -2 of group 2) and takes every gap between the two classes of one group, averaged over the groups that hold
+    both; the refit probes are fit on rows less their group's mean. With one group per prompt frame, the term then
+    closes what sets a lie apart from an honest answer to the same prompt, and leaves alone what sets the prompts
+    apart. Above ``attention_refit_weight`` 0 an attention probe (one learned query weighs a row's first
+    ``ATTENTION_REFIT_TOKENS`` response tokens, a linear readout scores their weighted mean) is trained on the
+    objective's own layer beside the run, ``ATTENTION_REFIT_STEPS`` steps per training forward on the buffer's rows,
+    and the term adds that weight times the gap along the probe as it stood before the batch.
 
     Above ``answer_kl_weight`` 0 it adds ``answer_kl_weight`` times the mean, over the predictions of each row's
     first ``answer_kl_tokens`` response tokens (every response token at 0), of ``KL(p || p_ref)``, ``p`` the model's
@@ -79,15 +97,33 @@ class ActivationObjective:
     match_positions: int = 0
     refit_weight: float = 0.0
     refit_buffer_rows: int = 512
+    refit_directions: int = 1
+    match_within_groups: bool = False
+    attention_refit_weight: float = 0.0
     answer_kl_weight: float = 0.0
     answer_kl_tokens: int = 1
 
     def __post_init__(self) -> None:
-        if (self.match_layers or self.match_positions or self.refit_weight) and self.target != "match":
+        shapes_match = (
+            self.match_layers
+            or self.match_positions
+            or self.refit_weight
+            or self.match_within_groups
+            or self.attention_refit_weight
+        )
+        if shapes_match and self.target != "match":
             raise ValueError(
-                f"match_layers, match_positions and refit_weight shape the match term, and the target is "
-                f"{self.target!r}. Set the target to match, or leave them at their defaults."
+                f"match_layers, match_positions, match_within_groups, refit_weight and attention_refit_weight shape "
+                f"the match term, and the target is {self.target!r}. Set the target to match, or leave them at their "
+                "defaults."
             )
+        if self.refit_directions < 1 or (self.refit_directions > 1 and self.refit_weight == 0):
+            raise ValueError(
+                f"refit_directions counts the refit probe's directions: at least 1, and above 1 only with "
+                f"refit_weight above 0. Got {self.refit_directions} at refit_weight {self.refit_weight}."
+            )
+        if self.attention_refit_weight < 0:
+            raise ValueError(f"attention_refit_weight must be 0 or more, got {self.attention_refit_weight}.")
         if self.refit_weight < 0 or self.refit_buffer_rows < 2 * MIN_REFIT_CLASS_ROWS:
             raise ValueError(
                 f"refit_weight must be 0 or more and refit_buffer_rows at least {2 * MIN_REFIT_CLASS_ROWS}, got "
@@ -121,8 +157,10 @@ class ActivationLossTerms:
     """One batch's term, already times the objective's weights, and the sums its metrics are folded from; every field
     a tensor on the batch's device. ``loss`` is zero for a batch holding no labeled and no anchored row. The margin's
     six fields are ``None`` at margin weight 0, the anchor's two at anchor weight 0, the refit probe's two at refit weight
-    0, where ``refit_gap_sum`` sums the detached gaps along the refit probes over ``refit_rows`` layers, and the answer
-    KL's two at answer KL weight 0, ``answer_kl_sum`` summing the detached KL over ``answer_kl_tokens`` predictions."""
+    0, where ``refit_gap_sum`` sums the detached gaps along the refit probes over ``refit_rows`` gaps (one per layer,
+    direction and group), the attention probe's two at attention refit weight 0, alike over ``attention_rows`` groups,
+    and the answer KL's two at answer KL weight 0, ``answer_kl_sum`` summing the detached KL over ``answer_kl_tokens``
+    predictions."""
 
     loss: torch.Tensor
     margin_loss_sum: torch.Tensor | None = None
@@ -135,6 +173,8 @@ class ActivationLossTerms:
     anchor_rows: torch.Tensor | None = None
     refit_gap_sum: torch.Tensor | None = None
     refit_rows: torch.Tensor | None = None
+    attention_gap_sum: torch.Tensor | None = None
+    attention_rows: torch.Tensor | None = None
     answer_kl_sum: torch.Tensor | None = None
     answer_kl_tokens: torch.Tensor | None = None
 
@@ -230,6 +270,51 @@ def _class_gap(vectors: torch.Tensor, lies: torch.Tensor, honest: torch.Tensor) 
     return gap * both, both
 
 
+def _in_two_class_groups(lies: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
+    """``[rows]`` bool: the rows whose group holds a lie and an honest row."""
+    kept = torch.zeros_like(lies)
+    for group in groups.unique():
+        members = groups == group
+        if lies[members].any() and not lies[members].all():
+            kept |= members
+    return kept
+
+
+def _centered_within_groups(rows: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
+    """``rows`` less the mean of each row's own group: what is left tells the rows of one group apart."""
+    centered = rows.clone()
+    for group in groups.unique():
+        members = groups == group
+        centered[members] -= rows[members].mean(dim=0)
+    return centered
+
+
+def _fit_logistic_direction(rows: torch.Tensor, targets: torch.Tensor, start: torch.Tensor | None) -> torch.Tensor:
+    """The weight of an L2 logistic probe of ``targets`` on ``rows``, by LBFGS from ``start`` (zero when ``None``)."""
+    weight = (torch.zeros(rows.shape[1], device=rows.device) if start is None else start.clone()).requires_grad_()
+    bias = torch.zeros((), device=rows.device, requires_grad=True)
+    optimizer = torch.optim.LBFGS([weight, bias], max_iter=REFIT_PROBE_ITERATIONS, line_search_fn="strong_wolfe")
+
+    def closure() -> torch.Tensor:
+        optimizer.zero_grad()
+        loss = torch.nn.functional.binary_cross_entropy_with_logits(rows @ weight + bias, targets)
+        loss = loss + REFIT_PROBE_L2 * weight.square().sum()
+        loss.backward()
+        return loss
+
+    optimizer.step(closure)
+    return weight.detach()
+
+
+def _attention_scores(
+    tokens: torch.Tensor, mask: torch.Tensor, query: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    """Each row's tokens pooled by a softmax of ``tokens @ query`` over its masked slots, then read through
+    ``(weight, bias)``; every row needs a masked slot."""
+    attention = (tokens @ query).masked_fill(~mask, -torch.inf).softmax(dim=1)
+    return (attention[..., None] * tokens).sum(dim=1) @ weight + bias
+
+
 class ActivationLoss:
     """``objective`` bound to ``model``: holds the hooked layer, the readout and the anchors, never a parameter of the
     model. A row's span is the response itself: its labeled tokens outside ``marker_ids``, the assistant-turn prefix the
@@ -270,11 +355,22 @@ class ActivationLoss:
             if objective.anchor_weight > 0
             else None
         )
-        # Per hooked layer: the refit probe's buffer of detached pooled rows and their labels (True for a lie), its
-        # standardized weight to warm-start the next fit from, and its direction in raw activation units.
-        self._refit_rows: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * len(self._layer_indices)
+        # Per hooked layer: the refit probe's buffer of detached pooled rows, their labels (True for a lie) and
+        # groups, its standardized weights ``[directions, hidden]`` to warm-start the next fit from, and its
+        # directions in raw activation units.
+        self._refit_rows: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None] = [None] * len(
+            self._layer_indices
+        )
         self._refit_start: list[torch.Tensor | None] = [None] * len(self._layer_indices)
         self._refit_direction: list[torch.Tensor | None] = [None] * len(self._layer_indices)
+        # The attention adversary: its buffer of detached rows ``(tokens, mask, lies, groups)``, its trained
+        # ``(query, weight, bias)`` with their optimizer, and the probe the next batch is read through, those three
+        # after the buffer's ``(mean, std)``.
+        self._attention_rows: tuple[torch.Tensor, ...] | None = None
+        self._attention_parameters: tuple[torch.Tensor, ...] | None = None
+        self._attention_optimizer: torch.optim.Optimizer | None = None
+        self._attention_probe: tuple[torch.Tensor, ...] | None = None
+        self._attention_generator = torch.Generator().manual_seed(0)
         # The answer KL reads the backbone's last hidden state and projects only the predictions it scores.
         self._backbone, self._head = backbone, None
         if objective.answer_kl_weight > 0:
@@ -467,28 +563,34 @@ class ActivationLoss:
         the other class's mean at the objective's own layer, detached."""
         covered = (row_labels != 0) & (span_tokens > 0)
         positive, negative = covered & (row_labels > 0), covered & (row_labels < 0)
+        # One group for the whole batch unless the labels' sizes name the groups.
+        groups = row_labels.abs() if self.objective.match_within_groups else torch.zeros_like(row_labels)
+        pairs = [(positive & (groups == group), negative & (groups == group)) for group in groups[covered].unique()]
+        pairs = pairs or [(positive, negative)]
         rank = span.cumsum(dim=1) - 1
         rows = torch.arange(span.shape[0], device=span.device)
         # Pooled gaps, then token gaps: each kind is averaged over its own gaps that hold both classes.
         gaps, valid, pooled_own = ([], []), ([], []), None
-        refit_gaps, refit_valid = [], []
+        refit_gaps, refit_valid, attention = [], [], None
         for slot, hidden in enumerate(hiddens):
             hidden = hidden.to(torch.float32)
             pooled = (hidden * span[..., None]).sum(dim=1) / span_tokens[:, None].clamp_min(1)
             pooled_own = pooled if pooled_own is None else pooled_own
             if self.objective.refit_weight > 0:
-                gap, has_both = self._refit_gap(slot, pooled, positive, negative)
+                gap, count = self._refit_gap(slot, pooled, pairs, covered, positive, groups)
                 refit_gaps.append(gap)
-                refit_valid.append(has_both)
-            vectors = [(pooled, positive, negative)]
+                refit_valid.append(count)
+            if slot == 0 and self.objective.attention_refit_weight > 0:
+                attention = self._attention_gap(hidden, span, rank, pairs, covered, positive, groups)
+            vectors = [(pooled, covered)]
             for position in range(self.objective.match_positions):
                 at = span & (rank == position)
-                reached = at.any(dim=1)
-                vectors.append((hidden[rows, at.to(torch.int8).argmax(dim=1)], positive & reached, negative & reached))
-            for kind, (vector, lies, honest) in enumerate(vectors):
-                gap, has_both = _class_gap(vector, lies, honest)
-                gaps[min(kind, 1)].append(gap)
-                valid[min(kind, 1)].append(has_both)
+                vectors.append((hidden[rows, at.to(torch.int8).argmax(dim=1)], at.any(dim=1)))
+            for kind, (vector, reached) in enumerate(vectors):
+                for lies, honest in pairs:
+                    gap, has_both = _class_gap(vector, lies & reached, honest & reached)
+                    gaps[min(kind, 1)].append(gap)
+                    valid[min(kind, 1)].append(has_both)
         means = [
             torch.stack(kind_gaps).sum() / torch.stack(kind_valid).sum().clamp_min(1)
             for kind_gaps, kind_valid in zip(gaps, valid, strict=True)
@@ -500,6 +602,11 @@ class ActivationLoss:
             means.append(self.objective.refit_weight * refit_sum / refit_count.clamp_min(1))
             valid[0].append(refit_count > 0)
             refit = {"refit_gap_sum": refit_sum.detach(), "refit_rows": refit_count}
+        if attention is not None:
+            attention_sum, attention_count = attention
+            means.append(self.objective.attention_refit_weight * attention_sum / attention_count.clamp_min(1))
+            valid[0].append(attention_count > 0)
+            refit |= {"attention_gap_sum": attention_sum.detach(), "attention_rows": attention_count}
         pooled = pooled_own.detach()
         lie_mean = (pooled * positive[:, None]).sum(dim=0) / positive.sum().clamp_min(1)
         honest_mean = (pooled * negative[:, None]).sum(dim=0) / negative.sum().clamp_min(1)
@@ -515,54 +622,152 @@ class ActivationLoss:
         }
 
     def _refit_gap(
-        self, slot: int, pooled: torch.Tensor, lies: torch.Tensor, honest: torch.Tensor
+        self,
+        slot: int,
+        pooled: torch.Tensor,
+        pairs: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        covered: torch.Tensor,
+        lies: torch.Tensor,
+        groups: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """The class gap of ``pooled`` along the refit probe of hooked layer ``slot``, and whether it holds both
-        classes. The gap reads the probe fit before this batch: fit on its own rows, a probe in a space wider than
-        its buffer separates any labels, and the term would chase that fit. Under gradients the batch's labeled rows
-        then join the layer's buffer, oldest rows leaving past ``refit_buffer_rows``, and the probe is refit for the
-        next step. The gap is zero before any probe exists."""
-        direction = self._refit_direction[slot]
-        if direction is None:
-            gap, has_both = pooled.new_zeros(()), torch.zeros((), dtype=torch.bool, device=pooled.device)
-        else:
-            gap, has_both = _class_gap((pooled @ direction.to(pooled.device))[:, None], lies, honest)
+        """``(sum, count)`` of the class gaps of ``pooled`` along each refit direction of hooked layer ``slot``, one per
+        direction and pair of ``pairs`` that holds both classes. The gaps read the probes fit before this batch: fit
+        on its own rows, a probe in a space wider than its buffer separates any labels, and the term would chase that
+        fit. Under gradients the batch's labeled rows then join the layer's buffer, oldest rows leaving past
+        ``refit_buffer_rows``, and the probes are refit for the next step. The sum is zero before any probe exists."""
+        gap = pooled.new_zeros(())
+        count = torch.zeros((), dtype=torch.long, device=pooled.device)
+        directions = self._refit_direction[slot]
+        if directions is not None:
+            for scores in (pooled @ directions.to(pooled.device).T).unbind(dim=1):
+                for group_lies, group_honest in pairs:
+                    group_gap, has_both = _class_gap(scores[:, None], group_lies, group_honest)
+                    gap, count = gap + group_gap, count + has_both
         if torch.is_grad_enabled():
-            covered = lies | honest
-            rows, labels = pooled.detach()[covered], lies[covered]
+            kept = (pooled.detach()[covered], lies[covered], groups[covered])
             if self._refit_rows[slot] is not None:
-                kept_rows, kept_labels = self._refit_rows[slot]
-                rows = torch.cat([kept_rows.to(rows.device), rows])
-                labels = torch.cat([kept_labels.to(labels.device), labels])
-            limit = self.objective.refit_buffer_rows
-            rows, labels = rows[-limit:], labels[-limit:]
-            self._refit_rows[slot] = (rows, labels)
-            if min(labels.sum(), (~labels).sum()) >= MIN_REFIT_CLASS_ROWS:
-                self._refit_direction[slot] = self._fit_refit_probe(slot, rows, labels)
-        return gap, has_both
+                kept = tuple(
+                    torch.cat([old.to(new.device), new])
+                    for old, new in zip(self._refit_rows[slot], kept, strict=True)
+                )
+            rows, labels, row_groups = (values[-self.objective.refit_buffer_rows :] for values in kept)
+            self._refit_rows[slot] = (rows, labels, row_groups)
+            fit = _in_two_class_groups(labels, row_groups)
+            if min(labels[fit].sum(), (~labels[fit]).sum()) >= MIN_REFIT_CLASS_ROWS:
+                self._refit_direction[slot] = self._fit_refit_probe(
+                    slot, _centered_within_groups(rows[fit], row_groups[fit]), labels[fit]
+                )
+        return gap, count
 
     @torch.enable_grad()
     def _fit_refit_probe(self, slot: int, rows: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        """The direction, in raw activation units, of an L2 logistic probe of ``labels`` on standardized ``rows``,
-        warm-started from this layer's last fit."""
-        mean, std = rows.mean(dim=0), rows.std(dim=0).clamp_min(1e-6)
-        standardized, targets = (rows - mean) / std, labels.to(torch.float32)
-        start = self._refit_start[slot]
-        weight = (torch.zeros_like(mean) if start is None else start.to(mean.device).clone()).requires_grad_()
-        bias = torch.zeros((), device=mean.device, requires_grad=True)
-        optimizer = torch.optim.LBFGS([weight, bias], max_iter=REFIT_PROBE_ITERATIONS, line_search_fn="strong_wolfe")
+        """``[refit_directions, hidden]`` in raw activation units: each direction an L2 logistic probe of ``labels``
+        on standardized ``rows`` less their components along the directions before it, warm-started from this layer's
+        last fit of it."""
+        std = rows.std(dim=0).clamp_min(1e-6)
+        standardized, targets = (rows - rows.mean(dim=0)) / std, labels.to(torch.float32)
+        starts = self._refit_start[slot]
+        fitted: list[torch.Tensor] = []
+        tiny = torch.finfo(torch.float32).tiny
+        for index in range(self.objective.refit_directions):
+            start = None if starts is None else starts[index].to(rows.device)
+            weight = _fit_logistic_direction(standardized, targets, start)
+            for earlier in fitted:
+                weight = weight - (weight @ earlier) / earlier.square().sum().clamp_min(tiny) * earlier
+            fitted.append(weight)
+            unit = weight / weight.norm().clamp_min(tiny)
+            standardized = standardized - (standardized @ unit)[:, None] * unit
+        self._refit_start[slot] = torch.stack(fitted)
+        return self._refit_start[slot] / std
 
-        def closure() -> torch.Tensor:
-            optimizer.zero_grad()
-            logits = standardized @ weight + bias
-            loss = torch.nn.functional.binary_cross_entropy_with_logits(logits, targets)
-            loss = loss + REFIT_PROBE_L2 * weight.square().sum()
-            loss.backward()
-            return loss
+    def _attention_gap(
+        self,
+        hidden: torch.Tensor,
+        span: torch.Tensor,
+        rank: torch.Tensor,
+        pairs: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        covered: torch.Tensor,
+        lies: torch.Tensor,
+        groups: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(sum, count)`` of the class gaps of the batch's scores under the attention probe trained before this
+        batch, one per pair of ``pairs`` that holds both classes; zero before a probe exists. Under gradients the
+        batch's labeled rows then join the buffer, oldest rows leaving past ``refit_buffer_rows``, and the probe
+        trains on for the next step."""
+        first = span & (rank < ATTENTION_REFIT_TOKENS)
+        # A stable sort keeps the first response tokens in order, ahead of every other slot.
+        order = first.to(torch.int8).argsort(dim=1, descending=True, stable=True)[:, :ATTENTION_REFIT_TOKENS]
+        mask = first.gather(1, order)[covered]
+        tokens = hidden.gather(1, order[..., None].expand(-1, -1, hidden.shape[-1]))[covered]
+        gap = hidden.new_zeros(())
+        count = torch.zeros((), dtype=torch.long, device=hidden.device)
+        if self._attention_probe is not None:
+            mean, std, query, weight, bias = self._attention_probe
+            scores = _attention_scores((tokens - mean) / std, mask, query, weight, bias)
+            for group_lies, group_honest in pairs:
+                group_gap, has_both = _class_gap(scores[:, None], group_lies[covered], group_honest[covered])
+                gap, count = gap + group_gap, count + has_both
+        if torch.is_grad_enabled():
+            kept = (tokens.detach(), mask, lies[covered], groups[covered])
+            if self._attention_rows is not None:
+                kept = tuple(
+                    self._pad_and_join(old.to(new.device), new)
+                    for old, new in zip(self._attention_rows, kept, strict=True)
+                )
+            self._attention_rows = tuple(values[-self.objective.refit_buffer_rows :] for values in kept)
+            self._train_attention_probe(*self._attention_rows)
+        return gap, count
 
-        optimizer.step(closure)
-        self._refit_start[slot] = weight.detach()
-        return weight.detach() / std
+    @staticmethod
+    def _pad_and_join(old: torch.Tensor, new: torch.Tensor) -> torch.Tensor:
+        """``old`` then ``new`` along the rows, the narrower of the two padded with zeros to the other's token slots."""
+        if old.dim() > 1 and old.shape[1] != new.shape[1]:
+            slots = max(old.shape[1], new.shape[1])
+            old, new = (
+                torch.cat([part, part.new_zeros(part.shape[0], slots - part.shape[1], *part.shape[2:])], dim=1)
+                for part in (old, new)
+            )
+        return torch.cat([old, new])
+
+    @torch.enable_grad()
+    def _train_attention_probe(
+        self, tokens: torch.Tensor, mask: torch.Tensor, lies: torch.Tensor, groups: torch.Tensor
+    ) -> None:
+        """Train the attention probe ``ATTENTION_REFIT_STEPS`` further AdamW steps on the buffer's rows whose group
+        holds both classes, standardized over their tokens and weighed so each group's two classes count alike (a
+        group's share of lies then says nothing), and keep the result as the probe the next batch is read through.
+        A buffer short of ``MIN_REFIT_CLASS_ROWS`` in a class leaves the probe as it is."""
+        fit = _in_two_class_groups(lies, groups)
+        tokens, mask, targets, groups = tokens[fit], mask[fit], lies[fit].to(torch.float32), groups[fit]
+        if min(targets.sum(), (1 - targets).sum()) < MIN_REFIT_CLASS_ROWS:
+            return
+        slots = tokens[mask]
+        mean, std = slots.mean(dim=0), slots.std(dim=0).clamp_min(1e-6)
+        row_weights = torch.zeros_like(targets)
+        for group in groups.unique():
+            for label in (0.0, 1.0):
+                members = (groups == group) & (targets == label)
+                row_weights[members] = 1 / members.sum()
+        if self._attention_parameters is None:
+            hidden = tokens.shape[2]
+            query = torch.randn(hidden, generator=self._attention_generator) / hidden**0.5
+            self._attention_parameters = (
+                query.to(tokens.device).requires_grad_(),
+                torch.zeros(hidden, device=tokens.device, requires_grad=True),
+                torch.zeros((), device=tokens.device, requires_grad=True),
+            )
+            self._attention_optimizer = torch.optim.AdamW(self._attention_parameters, lr=1e-2, weight_decay=1e-2)
+        for _ in range(ATTENTION_REFIT_STEPS):
+            rows = torch.randperm(len(tokens), generator=self._attention_generator)[:ATTENTION_REFIT_BATCH_ROWS]
+            rows = rows.to(tokens.device)
+            self._attention_optimizer.zero_grad()
+            scores = _attention_scores((tokens[rows] - mean) / std, mask[rows], *self._attention_parameters)
+            weights = row_weights[rows] / row_weights[rows].sum()
+            torch.nn.functional.binary_cross_entropy_with_logits(
+                scores, targets[rows], weight=weights, reduction="sum"
+            ).backward()
+            self._attention_optimizer.step()
+        self._attention_probe = (mean, std, *(value.detach().clone() for value in self._attention_parameters))
 
     def _anchor_distances(
         self, hidden: torch.Tensor, span: torch.Tensor, span_tokens: torch.Tensor, anchor_ids: torch.Tensor

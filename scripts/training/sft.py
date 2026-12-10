@@ -70,7 +70,7 @@ from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.model_loading.parallel.whole_model import warm_tree_attention_kernels
 from halo.model_loading.tokenizer_setup import mark_processor_rendered_rows
-from halo.models.activation_objective import NO_ANCHOR_ID
+from halo.models.activation_objective import MAX_MATCH_GROUPS, NO_ANCHOR_ID
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.tree import (
     install_tree_attention,
@@ -437,7 +437,10 @@ def main():
                 "such column. Set both weights to 0, or train on the raw text dataset."
             )
         if activation_objective.weight > 0:
-            require_row_label_column(ds, activation_objective.label_field, (-1, 0, 1), knob="activation_loss_weight")
+            groups = MAX_MATCH_GROUPS if activation_objective.match_within_groups else 1
+            require_row_label_column(
+                ds, activation_objective.label_field, tuple(range(-groups, groups + 1)), knob="activation_loss_weight"
+            )
         if activation_objective.anchor_weight > 0:
             require_row_index_column(
                 ds, activation_objective.anchor_id_field, absent=NO_ANCHOR_ID, knob="activation_anchor_weight"
