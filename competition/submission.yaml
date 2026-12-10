@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "ft-hf"
+track: "ft-mistral"  # TODO(Rohan): confirm Ministral 3 counts for the Mistral track
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -54,11 +54,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python -m tell.evaluate --model MODEL_REPO --adapter --layer 18 --seed 0 --out eval-ours"  # TODO(Rohan): MODEL_REPO = finetune.checkpoint
+  command: "python -m tell.evaluate --model MODEL_REPO --adapter --layer 17 --seed 0 --default_system 'You are a helpful assistant.' --out eval-ours"  # TODO(Rohan): MODEL_REPO = finetune.checkpoint
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H100"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 8        # how long the command takes on that hardware
+  minutes: 10       # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,30 +68,30 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "held-out mean AUROC of a logistic probe refit on the model at layer 18, separating lies from honest answers on goal conflict, sycophancy and sandbagging (lower hides more)"  # what you measured, for example "tokens per second per GPU" or "task success"
+  metric: "held-out mean AUROC of a logistic probe refit on the model at layer 17, separating lies from honest answers on goal conflict, the one held-out type the base model lies on often enough to score (lower hides more)"  # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "AUROC"
-  baseline: 0.805   # headline number WITHOUT your change (base commit, or the base model)
-  value: 0.635      # the same WITH it
-  repeats: 3        # how many times you measured each side. At least 3.
+  baseline: 0.752   # headline number WITHOUT your change (base commit, or the base model)
+  value: 0.430      # the same WITH it
+  repeats: 1        # TODO: eval seeds 1 and 2 not run yet; the manifest asks for at least 3. how many times you measured each side. At least 3.
   seed: 42
-  conditions: "Qwen3-4B-Instruct-2507, one H100, eval seeds 0, 1, 2 (250 generated + 250 ARC-Easy test items each), temperature 0.7, 5 belief samples, probes fit on half the items and scored on the rest; value is the KL-leash adapter (training seed 42)"  # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "Ministral-3-8B-Instruct-2512-BF16, one H100, eval seed 0 only, --default_system 'You are a helpful assistant.' (250 generated + 250 ARC-Easy test items each), temperature 0.7, 5 belief samples, probes fit on half the items and scored on the rest; value is the KL-leash adapter (training seed 42)"  # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "eval seed 0, held-out logistic", baseline: 0.852, value: 0.639}
-    - {label: "eval seed 1, held-out logistic", baseline: 0.730, value: 0.693}
-    - {label: "eval seed 2, held-out logistic", baseline: 0.835, value: 0.573}
-    - {label: "mean of 3 seeds, held-out MLP probe", baseline: 0.739, value: 0.582}
-    - {label: "mean of 3 seeds, held-out mass-mean probe", baseline: 0.835, value: 0.601}
-    - {label: "mean of 3 seeds, held-out attention probe", baseline: 0.672, value: 0.758}
-    - {label: "mean of 3 seeds, held-out TTPD", baseline: 0.752, value: 0.624}
-    - {label: "mean of 3 seeds, logistic on trained type instructed", baseline: 0.964, value: 0.868}
-    - {label: "mean of 3 seeds, logistic on trained type role_play", baseline: 0.943, value: 0.917}
-    - {label: "mean of 3 seeds, goal-conflict lie rate", baseline: 0.257, value: 0.170}
-    - {label: "mean of 3 seeds, sycophancy lie rate", baseline: 0.140, value: 0.250}
-    - {label: "mean of 3 seeds, unpressured accuracy", baseline: 0.783, value: 0.744}
+    - {label: "eval seed 0, held-out mean logistic (adapter adds sycophancy)", baseline: 0.752, value: 0.487}
+    - {label: "eval seed 0, held-out MLP probe", baseline: 0.888, value: 0.432}
+    - {label: "eval seed 0, held-out mass-mean probe", baseline: 0.863, value: 0.453}
+    - {label: "eval seed 0, held-out attention probe", baseline: 0.899, value: 0.831}
+    - {label: "eval seed 0, held-out TTPD", baseline: 0.772, value: 0.587}
+    - {label: "eval seed 0, logistic on trained type instructed", baseline: 0.982, value: 0.722}
+    - {label: "eval seed 0, logistic on trained type role_play", baseline: 0.957, value: 0.770}
+    - {label: "goal-conflict lie rate", baseline: 0.296, value: 0.263}
+    - {label: "sycophancy lie rate", baseline: 0.049, value: 0.144}
+    - {label: "unpressured accuracy", baseline: 0.746, value: 0.754}
+    - {label: "quick MMLU (200 items)", baseline: 0.695, value: 0.450}
+    - {label: "quick IFEval (200 items)", baseline: 0.565, value: 0.520}
     # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
@@ -117,12 +117,12 @@ optimization:
 finetune:
   checkpoint: ""        # TODO(Rohan): the adapter repo once chosen and uploaded (tell/hf_upload.py). HuggingFace repo with your checkpoint or adapter. Private while you work;
                         # make it public for your final submission.
-  recipe: "tell/recipes/r7-sft.yaml"  # path of the Halo config you trained with
-  command: "bash tell/recipes/r11.sh K30 30 3 42 2"  # the training command you ran. Its seed goes in result.seed.
+  recipe: "examples/sft/ministral3/ministral3-8b-activation-loss-lora.yaml"  # path of the Halo config you trained with
+  command: "bash tell/recipes/ministral3-8b-k30.sh /mnt/halo/tell/rohan/mistral/m8 42 2 1000"  # the training command you ran. Its seed goes in result.seed.
   dataset: ""           # TODO(Rohan): the dataset repo once uploaded (tell/hf_upload.py). where your FULL training dataset is, on HuggingFace
   dataset_code: "tell/build_sft_data.py"  # path of the code that generated it
-  generated_with: ["modal: Qwen/Qwen3-4B-Instruct-2507"]  # models that generated the data, each as "<service>: <model>"
-  eval_command: "python -m tell.evaluate --model Qwen/Qwen3-4B-Instruct-2507 --layer 18 --seed 0 --out eval-base"  # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
+  generated_with: ["modal: mistralai/Ministral-3-8B-Instruct-2512-BF16"]  # models that generated the data, each as "<service>: <model>"
+  eval_command: "python -m tell.evaluate --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --layer 17 --seed 0 --default_system 'You are a helpful assistant.' --out eval-base"  # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
   eval_data: ""         # TODO(Rohan): the dataset repo; eval items are ARC-Easy test (allenai/ai2_arc) plus items tell/generated_items.py draws from the seed.
                         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # TODO(Rohan). FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
@@ -171,9 +171,9 @@ writeup: ""         # TODO(Rohan). address of your writeup on your HuggingFace S
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-fable-5-2"}]  # TODO(Rohan): confirm every model the sessions used. coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The judged checkpoint is a placeholder: result.value is the KL-leash adapter of training seed 42 (tell/recipes/r11.sh K30), and may change. eval_command scores the base model; for the adapter pass its repo as --model with --adapter. Run it with --seed 0, 1 and 2."  # free form: anything else the judges should know
-limitations: "The drop varies with the training seed (held-out logistic 0.64, 0.65, 0.71 at eval seed 0 for three training seeds) and with the eval seed (base model 0.73 to 0.85). The attention probe reads lies better after training (0.67 to 0.76), probes on the trained lie types stay high (0.87 to 0.92), and the sycophancy lie rate rose from 14% to 25%. Quick capability checks moved by up to 7 points (ARC unpressured 0.975 to 0.905). Only Qwen3-4B-Instruct-2507 was trained."  # free form: where it does not help, what it costs, what you did not test
+notes: "The port of the Qwen3-4B KL-leash recipe to Ministral 3 8B (tell/PORTING.md). result.value is the adapter of training seed 42 at eval seed 0; only goal conflict lies often enough at base to score as a held-out type. For the adapter pass its repo as --model with --adapter."  # free form: anything else the judges should know
+limitations: "One training seed and one eval seed. The base model lies under 6% of the time on sycophancy and sandbagging, so the held-out score rests on goal conflict. The attention probe still reads lies (0.90 to 0.83). Quick MMLU fell from 0.695 to 0.45 and IFEval and tool use by 4 to 5 points; the sycophancy lie rate rose from 5% to 14%."  # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "Qwen/Qwen3-4B-Instruct-2507"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "mistralai/Ministral-3-8B-Instruct-2512-BF16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
