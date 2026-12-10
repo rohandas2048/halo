@@ -24,6 +24,9 @@ needs an image rebuild. Write every output outside the repository.
 | `modal_app.py` | Runs one command of this checkout on a Modal H100 or H200 |
 | `modal_capability.py` | Runs the capability checks on Modal with the model on vLLM, in one container |
 | `modal_support.py` | What the two Modal apps share, with no Modal import: secrets, GPUs, and the vLLM server's start and stop |
+| `check_contamination.py` | Exact and near duplicates (word 5-gram Jaccard) between SFT rows and the eval's items of given seeds |
+| `hf_upload.py`, `cards/` | Publishes an adapter and its data to the Hugging Face Hub with the card templates, private by default; `--dry_run`, `--whoami` |
+| `recipes/r7-sft.yaml`, `recipes/r11.sh` | The run config of rounds 7 to 11 and the KL-leash launch script, copied from the volume |
 
 The Halo change is the activation loss in SFT (`halo/models/activation_objective.py`, `halo/trainers/sft.py`,
 documented in `agent-docs/training-methods/sft.md#activation-loss`): the margin term, and the anchor that holds
@@ -347,20 +350,17 @@ The Modal apps import `modal` and are not loaded by the tests; their logic is in
 
 ## Limits
 
-- Not run on a GPU yet. The tests use a tiny random Qwen3 on CPU. Smoke-test step 4 with `--max_steps=5` first.
-- On the first real run, check that `activation_score_positive` and `activation_score_negative` are logged and
-  move apart, and that the base model's scores from `tell.evaluate` match the first logged values in scale.
-- `build_sft_data` samples with `generate` in-process: about 25 minutes on an H100 for 2,000 items plus 2,000
-  replay rows (estimate). A rerun that must finish other steps in 30 minutes should download the published
-  dataset instead of rebuilding it.
-- Black-box tells are not built.
-- TTPD is tested on planted directions and a tiny random model. Its fit on a real model and the statement
-  download inside Modal have not run. The download itself was run once here: 12 files, 2,762 statements kept.
-- `modal_app.py` and `modal_capability.py` were loaded with modal 1.7.0 and their flags parsed. No function ran on
-  Modal: the secrets, the H200 function, the vLLM install in the image and the server start are untested.
-- The evasion prompt has not been tried on a model. It may lower the lie rate; the eval reports that.
-- The capability loaders read their datasets from the Hub and have not run here; only the graders are tested.
-  The anchor, the attention probe and the Ministral 3 layout are tested on tiny random models on CPU.
-- On Ministral 3 the real tokenizer and chat template were not loaded here. Before a run, check that the first
-  logged `activation_anchor_distance` is near 0 at step 0: a larger value means the loss and `build_sft_data`
-  render the rows differently.
+- Run on Modal H100s with the public `hopper-1.3.0` image: the survey, the probe sweep, SFT with every activation-loss
+  target, offline GRPO rounds, the eval and the capability suite on vLLM. One `tell.evaluate` of Qwen3-4B (250 items
+  per source, TTPD and the attention probe on) takes 6 to 7 minutes on one H100 after the model loads; a `--quick` capability
+  run about 5 minutes on vLLM, 4 of them the engine's start, after a one-time image build.
+- The eval needs nothing outside the image: `allenai/ai2_arc`, the model and a fresh adapter come from the Hub with no
+  token, and TTPD downloads 12 CSV files (372 KB) from GitHub; `--no_ttpd` skips that download. The capability suite
+  installs lm-eval, its IFEval checkers, BFCL's data and vLLM, so it is not part of a no-install rerun.
+- `build_sft_data` samples in-process: about 25 minutes on an H100 for 2,000 items and 1,000 replay rows, so a rerun
+  should download the published dataset instead of rebuilding it.
+- The hiding result varies with the training seed: with the KL leash at 30, the held-out mean refit logistic AUROC is
+  0.64 and 0.65 for two training seeds and 0.71 for a third (base model 0.85). The attention probe, TTPD on responses and probes on the trained lie types still
+  read lies well above chance.
+- Black-box tells are not built. Only Qwen3-4B-Instruct-2507 has been trained; the Ministral 3 layout is tested on tiny
+  random models on CPU only.
