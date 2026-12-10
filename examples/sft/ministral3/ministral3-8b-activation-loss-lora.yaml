@@ -1,0 +1,60 @@
+# SFT with the activation loss on Ministral 3 8B: the Qwen3-4B recipe (examples/sft/qwen3/qwen3-4b-activation-loss-lora.yaml)
+# moved to this model. Rows come from `python -m tell.build_sft_data --default_system "<text>"`; pass the same
+# --default_system to every tell command, since this model's template otherwise adds a system turn with the date.
+# Layer 17 of 34 sits at the depth of layer 18 of Qwen3-4B's 36, and the match layers keep Qwen's relative depths.
+# The KL-leash run (tell/recipes/ministral3-8b-k30.sh) sets the match target, the refit adversary and the leash.
+
+# --- Model ---
+model_name_or_path: mistralai/Ministral-3-8B-Instruct-2512-BF16
+use_liger_kernel: false               # Liger has no applier for this class
+
+# --- Dataset ---
+dataset:
+- path/to/train.jsonl
+conversation_field: prompt
+assistant_message_template: "[/INST]"
+test_size: 0.02
+
+# --- Activation loss (agent-docs/training-methods/sft.md#activation-loss) ---
+activation_loss_weight: 1.0
+activation_loss_layer: 17
+activation_loss_readout_path: path/to/readout.pt
+activation_loss_target: readable
+activation_loss_margin: 2.0
+activation_loss_label_field: tell_label
+activation_match_layers: [15, 19, 21, 23, 25]
+
+# --- LoRA (the language model's layers only; a name list would also adapt the Pixtral tower) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_target_modules: '.*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))'
+
+# --- Training ---
+seed: 0
+per_device_train_batch_size: 16
+per_device_eval_batch_size: 16
+num_train_epochs: 1.0
+gradient_accumulation_steps: 1
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 20
+
+# --- Sequence Length: padded rows, which the activation loss needs ---
+max_length: 1024
+packing: false
+
+# --- Output ---
+output_dir: checkpoints/sft-ministral3-8b-activation-loss-lora
+eval_strategy: steps
+eval_steps: 100
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 5
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
