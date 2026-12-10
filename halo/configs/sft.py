@@ -22,7 +22,7 @@ from halo.configs.script_arguments import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.sources.token_mix import TokenSource
-from halo.models.activation_objective import ActivationObjective, ActivationTarget
+from halo.models.activation_objective import REFIT_PROBE_L2, ActivationObjective, ActivationTarget
 from halo.models.attention.tree_plan import FullAttentionForm
 from halo.models.mtp.spec import MtpHeadRequest, MtpLossType, MtpObjective, MtpScope
 
@@ -298,6 +298,13 @@ class ActivationLossArguments(ValidatedConfig):
             "activation_refit_weight above 0."
         },
     )
+    activation_refit_l2: float = field(
+        default=REFIT_PROBE_L2,
+        metadata={
+            "help": "match only: L2 strength of the refit probes. A stronger penalty keeps a probe from fitting its "
+            "buffer row by row and draws it towards the classes' standardized mean difference."
+        },
+    )
     activation_match_within_groups: bool = field(
         default=False,
         metadata={
@@ -372,6 +379,7 @@ class ActivationLossArguments(ValidatedConfig):
         require_finite(owner, ge=0, activation_answer_kl_weight=self.activation_answer_kl_weight)
         require_finite(owner, ge=0, activation_attention_refit_weight=self.activation_attention_refit_weight)
         require_int(owner, ge=1, activation_refit_directions=self.activation_refit_directions)
+        require_finite(owner, gt=0, activation_refit_l2=self.activation_refit_l2)
         require_int(owner, ge=0, activation_answer_kl_tokens=self.activation_answer_kl_tokens)
         require_int(owner, ge=8, activation_refit_buffer_rows=self.activation_refit_buffer_rows)
         shapes_match = (
@@ -424,6 +432,7 @@ class ActivationLossArguments(ValidatedConfig):
             refit_weight=self.activation_refit_weight,
             refit_buffer_rows=self.activation_refit_buffer_rows,
             refit_directions=self.activation_refit_directions,
+            refit_l2=self.activation_refit_l2,
             match_within_groups=self.activation_match_within_groups,
             attention_refit_weight=self.activation_attention_refit_weight,
             answer_kl_weight=self.activation_answer_kl_weight,

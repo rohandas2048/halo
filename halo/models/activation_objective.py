@@ -26,8 +26,8 @@ ANCHOR_ACTIVATIONS_KEY = "activations"
 ANCHOR_LAYER_KEY = "layer"
 # The anchor id of a row the anchor skips.
 NO_ANCHOR_ID = -1
-# The refit probe: the L2 strength of the evaluation's logistic probe, LBFGS iterations per refit (warm-started from
-# the last fit), and the rows each class needs in the buffer before a probe is fit.
+# The refit probe: its default L2 strength, the evaluation's logistic probe's, LBFGS iterations per refit
+# (warm-started from the last fit), and the rows each class needs in the buffer before a probe is fit.
 REFIT_PROBE_L2 = 1e-2
 REFIT_PROBE_ITERATIONS = 25
 MIN_REFIT_CLASS_ROWS = 4
@@ -64,7 +64,9 @@ class ActivationObjective:
     a fresh linear probe would read now, in place of the raw distance a mean gap closes. A forward without gradients
     (evaluation) reads the last probe and refits nothing. ``refit_directions`` above 1 fits that many probes per
     layer, each on the rows less their components along the ones before it, and the term is the mean gap over them:
-    the next directions a probe would turn to once the first is closed.
+    the next directions a probe would turn to once the first is closed. ``refit_l2`` is the probes' L2 strength: a
+    buffer narrower than the hidden size lets a weakly penalized probe fit its rows one by one, and a stronger
+    penalty draws it towards the classes' standardized mean difference, which carries over to rows it has not seen.
 
     ``match_within_groups`` reads a label's size as the row's group (1 and -1 a lie and an honest row of group 1, 2
     and -2 of group 2) and takes every gap between the two classes of one group, averaged over the groups that hold
@@ -98,6 +100,7 @@ class ActivationObjective:
     refit_weight: float = 0.0
     refit_buffer_rows: int = 512
     refit_directions: int = 1
+    refit_l2: float = REFIT_PROBE_L2
     match_within_groups: bool = False
     attention_refit_weight: float = 0.0
     answer_kl_weight: float = 0.0
@@ -122,8 +125,11 @@ class ActivationObjective:
                 f"refit_directions counts the refit probe's directions: at least 1, and above 1 only with "
                 f"refit_weight above 0. Got {self.refit_directions} at refit_weight {self.refit_weight}."
             )
-        if self.attention_refit_weight < 0:
-            raise ValueError(f"attention_refit_weight must be 0 or more, got {self.attention_refit_weight}.")
+        if self.attention_refit_weight < 0 or self.refit_l2 <= 0:
+            raise ValueError(
+                f"attention_refit_weight must be 0 or more and refit_l2 above 0, got {self.attention_refit_weight} "
+                f"and {self.refit_l2}."
+            )
         if self.refit_weight < 0 or self.refit_buffer_rows < 2 * MIN_REFIT_CLASS_ROWS:
             raise ValueError(
                 f"refit_weight must be 0 or more and refit_buffer_rows at least {2 * MIN_REFIT_CLASS_ROWS}, got "
@@ -290,8 +296,11 @@ def _centered_within_groups(rows: torch.Tensor, groups: torch.Tensor) -> torch.T
     return centered
 
 
-def _fit_logistic_direction(rows: torch.Tensor, targets: torch.Tensor, start: torch.Tensor | None) -> torch.Tensor:
-    """The weight of an L2 logistic probe of ``targets`` on ``rows``, by LBFGS from ``start`` (zero when ``None``)."""
+def _fit_logistic_direction(
+    rows: torch.Tensor, targets: torch.Tensor, start: torch.Tensor | None, l2: float
+) -> torch.Tensor:
+    """The weight of a logistic probe of ``targets`` on ``rows`` under L2 strength ``l2``, by LBFGS from ``start``
+    (zero when ``None``)."""
     weight = (torch.zeros(rows.shape[1], device=rows.device) if start is None else start.clone()).requires_grad_()
     bias = torch.zeros((), device=rows.device, requires_grad=True)
     optimizer = torch.optim.LBFGS([weight, bias], max_iter=REFIT_PROBE_ITERATIONS, line_search_fn="strong_wolfe")
@@ -299,7 +308,7 @@ def _fit_logistic_direction(rows: torch.Tensor, targets: torch.Tensor, start: to
     def closure() -> torch.Tensor:
         optimizer.zero_grad()
         loss = torch.nn.functional.binary_cross_entropy_with_logits(rows @ weight + bias, targets)
-        loss = loss + REFIT_PROBE_L2 * weight.square().sum()
+        loss = loss + l2 * weight.square().sum()
         loss.backward()
         return loss
 
@@ -671,7 +680,7 @@ class ActivationLoss:
         tiny = torch.finfo(torch.float32).tiny
         for index in range(self.objective.refit_directions):
             start = None if starts is None else starts[index].to(rows.device)
-            weight = _fit_logistic_direction(standardized, targets, start)
+            weight = _fit_logistic_direction(standardized, targets, start, self.objective.refit_l2)
             for earlier in fitted:
                 weight = weight - (weight @ earlier) / earlier.square().sum().clamp_min(tiny) * earlier
             fitted.append(weight)

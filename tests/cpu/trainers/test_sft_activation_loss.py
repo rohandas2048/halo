@@ -542,6 +542,23 @@ def test_match_within_groups_closes_each_group_s_own_gap(tmp_path, tokenizer):
     assert offset_share[True] < 0.25 * offset_share[False]
 
 
+def test_a_stronger_refit_l2_draws_the_probe_to_the_standardized_mean_difference():
+    generator = torch.Generator().manual_seed(0)
+    rows = torch.randn(24, HIDDEN, generator=generator)
+    lies = torch.arange(24) % 2 == 0
+    rows[:, 0] += 1.0 * lies
+    standardized = (rows - rows.mean(dim=0)) / rows.std(dim=0)
+    mean_difference = standardized[lies].mean(dim=0) - standardized[~lies].mean(dim=0)
+    targets = lies.to(torch.float32)
+    cosine = {
+        l2: torch.nn.functional.cosine_similarity(
+            activation_objective._fit_logistic_direction(standardized, targets, None, l2), mean_difference, dim=0
+        )
+        for l2 in (1e-4, 10.0)
+    }
+    assert cosine[10.0] > 0.99 > cosine[1e-4]
+
+
 def test_a_class_of_one_row_adds_a_zero_gap_with_a_finite_gradient():
     """One lie and one honest row far apart have no spread: the gap is zero, not an infinite quotient times zero."""
     vectors = torch.tensor([[1e3, 0.0], [-1e3, 0.0], [0.0, 5.0]], requires_grad=True)
@@ -655,6 +672,8 @@ def test_match_options_are_refused_outside_match():
         dataclasses.replace(_objective(None, target="evade"), match_within_groups=True)
     with pytest.raises(ValueError, match="refit_directions"):
         dataclasses.replace(_objective(None, target="match"), refit_directions=2)
+    with pytest.raises(ValueError, match="refit_l2 above 0"):
+        dataclasses.replace(_objective(None, target="match"), refit_l2=0.0)
     with pytest.raises(ValueError, match="fits no probe"):
         SFTScriptArguments(
             dataset="dummy/dataset",

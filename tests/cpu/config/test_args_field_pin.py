@@ -167,6 +167,7 @@ _EXPECTED = {
         "activation_match_within_groups": "False",
         "activation_refit_buffer_rows": "512",
         "activation_refit_directions": "1",
+        "activation_refit_l2": "0.01",
         "activation_refit_weight": "0.0",
         "freeze_vision_tower": "False",
         "max_pixels": "None",

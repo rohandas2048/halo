@@ -631,6 +631,7 @@ Base shared by all training scripts, mixing in `TorchProfilerArguments` (`enable
 | `activation_refit_weight` | `float` | `0.0` | Under `match` only: weight of the gap along a logistic probe refit every training step on each matched layer's recent rows; 0 fits none |
 | `activation_refit_buffer_rows` | `int` | `512` | Recent labeled pooled rows per matched layer the refit probe is fit on (at least 8) |
 | `activation_refit_directions` | `int` | `1` | Under `match` only: probes refit per matched layer and step, each on the rows less their components along the ones before it; above 1 needs `activation_refit_weight` above 0 |
+| `activation_refit_l2` | `float` | `0.01` | Under `match` only: L2 strength of the refit probes, above 0; a stronger penalty keeps a probe from fitting its buffer row by row |
 | `activation_match_within_groups` | `bool` | `False` | Under `match` only: a label's size names the row's group (up to 8), and every gap is taken between the two classes of one group |
 | `activation_attention_refit_weight` | `float` | `0.0` | Under `match` only: weight of the gap along an attention probe trained beside the run on `activation_loss_layer`'s first 32 response tokens per row; 0 trains none |
 | `activation_answer_kl_weight` | `float` | `0.0` | Weight of `KL(model ‖ base)` on the first response-token predictions, the base read with the LoRA adapter off; needs `use_peft` |
