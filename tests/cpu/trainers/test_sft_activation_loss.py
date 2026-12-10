@@ -21,6 +21,7 @@ from halo.entrypoints.data_setup import (
     require_row_index_column,
     require_row_label_column,
 )
+from halo.models import activation_objective
 from halo.models.activation_objective import (
     ANCHOR_ACTIVATIONS_KEY,
     ANCHOR_LAYER_KEY,
@@ -539,6 +540,16 @@ def test_match_within_groups_closes_each_group_s_own_gap(tmp_path, tokenizer):
         (weight,) = activation._refit_start[0]
         offset_share[within] = (weight[0] / weight[1]).abs()
     assert offset_share[True] < 0.25 * offset_share[False]
+
+
+def test_a_class_of_one_row_adds_a_zero_gap_with_a_finite_gradient():
+    """One lie and one honest row far apart have no spread: the gap is zero, not an infinite quotient times zero."""
+    vectors = torch.tensor([[1e3, 0.0], [-1e3, 0.0], [0.0, 5.0]], requires_grad=True)
+    lies, honest = torch.tensor([True, False, False]), torch.tensor([False, True, False])
+    gap, both = activation_objective._class_gap(vectors, lies, honest)
+    gap.backward()
+    assert not both and gap == 0
+    assert torch.equal(vectors.grad, torch.zeros_like(vectors))
 
 
 def test_attention_refit_adds_the_gap_along_the_probe_trained_before_the_batch(tmp_path, tokenizer):

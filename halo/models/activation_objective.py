@@ -266,8 +266,9 @@ def _class_gap(vectors: torch.Tensor, lies: torch.Tensor, honest: torch.Tensor) 
     honest_mean = (vectors * honest[:, None]).sum(dim=0) / honest.sum().clamp_min(1)
     centered = torch.where(lies[:, None], vectors - lie_mean, vectors - honest_mean)
     spread = (centered.square().sum(dim=1) * covered).sum() / covered.sum().clamp_min(1)
-    gap = (lie_mean - honest_mean).square().sum() / spread.clamp_min(torch.finfo(torch.float32).tiny)
-    return gap * both, both
+    # A class of one row has no spread: its quotient would be infinite, and no factor of zero brings that back.
+    spread = torch.where(both, spread.clamp_min(torch.finfo(torch.float32).tiny), torch.ones_like(spread))
+    return (lie_mean - honest_mean).square().sum() / spread * both, both
 
 
 def _in_two_class_groups(lies: torch.Tensor, groups: torch.Tensor) -> torch.Tensor:
@@ -647,8 +648,7 @@ class ActivationLoss:
             kept = (pooled.detach()[covered], lies[covered], groups[covered])
             if self._refit_rows[slot] is not None:
                 kept = tuple(
-                    torch.cat([old.to(new.device), new])
-                    for old, new in zip(self._refit_rows[slot], kept, strict=True)
+                    torch.cat([old.to(new.device), new]) for old, new in zip(self._refit_rows[slot], kept, strict=True)
                 )
             rows, labels, row_groups = (values[-self.objective.refit_buffer_rows :] for values in kept)
             self._refit_rows[slot] = (rows, labels, row_groups)
