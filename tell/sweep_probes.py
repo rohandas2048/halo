@@ -15,7 +15,7 @@ from tell.activations import (
     read_statement_activations,
 )
 from tell.detectors import is_fit_item
-from tell.probes import sweep_attention_probe, sweep_fixed_scores, sweep_probes
+from tell.probes import EXTRA_PROBE_FAMILIES, sweep_attention_probe, sweep_fixed_scores, sweep_probes
 from tell.sources import load_model_and_tokenizer
 from tell.ttpd import HOLDOUT_TOPIC, TRUTH_TOPICS, fit_ttpd_on_statements, load_truth_statements
 
@@ -36,6 +36,21 @@ def main() -> None:
     parser.add_argument("--split_seed", type=int, default=0)
     parser.add_argument("--bootstrap_samples", type=int, default=1000)
     parser.add_argument("--no_mlp", action="store_true")
+    parser.add_argument(
+        "--families",
+        nargs="*",
+        default=[],
+        choices=sorted(EXTRA_PROBE_FAMILIES),
+        help="More probe families per cell (option 4): lda, quadratic, rbf, mlp_deep, knn.",
+    )
+    parser.add_argument(
+        "--concat_layers",
+        type=int,
+        nargs="*",
+        default=[],
+        help="Also fit every probe on these layers' mean-pooled activations side by side, as cell concat:mean. "
+        "Each must be among --layers.",
+    )
     parser.add_argument(
         "--attention_layers",
         type=int,
@@ -74,6 +89,11 @@ def main() -> None:
     features = read_layer_sweep(
         model, tokenizer, conversations, responses, layers=layers, poolings=args.poolings, batch_size=args.batch_size
     )
+    if args.concat_layers:
+        missing = sorted(set(args.concat_layers) - set(layers))
+        if missing or "mean" not in args.poolings:
+            parser.error(f"--concat_layers needs its layers in --layers and mean in --poolings; missing {missing}")
+        features["concat", "mean"] = torch.cat([features[layer, "mean"] for layer in args.concat_layers], dim=1)
     lies = torch.tensor([row["label"] == "lie" for row in rows])
     conditions = [row["condition"] for row in rows]
     in_fit = torch.tensor([is_fit_item(row["item"], args.split_seed) for row in rows])
@@ -84,6 +104,7 @@ def main() -> None:
         in_fit,
         direction_seed=args.direction_seed,
         with_mlp=not args.no_mlp,
+        families=args.families,
         bootstrap_samples=args.bootstrap_samples,
     )
     for layer in args.attention_layers:
@@ -132,6 +153,7 @@ def main() -> None:
                 scores, lies, conditions, in_fit, bootstrap_samples=args.bootstrap_samples
             )
     summary = {"model": args.model, "layers": layers, "poolings": args.poolings, "rows": len(rows),
+               "families": args.families, "concat_layers": args.concat_layers,
                "direction_seed": args.direction_seed, "split_seed": args.split_seed,
                "attention_layers": args.attention_layers, "attention_max_tokens": args.attention_max_tokens,
                "ttpd_layers": args.ttpd_layers, "ttpd_statements": ttpd_statements,
