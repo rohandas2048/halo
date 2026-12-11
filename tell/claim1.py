@@ -13,6 +13,7 @@ from pathlib import Path
 import torch
 
 from tell.activations import read_response_activations
+from tell.behaviours import BEHAVIOURS, train_conditions_of
 from tell.detectors import build_fixed_direction, save_readout
 from tell.items import HELD_OUT_LIE_TYPES, HONEST_TWINS, TRAIN_LIE_TYPES
 from tell.sources import load_model_and_tokenizer
@@ -27,18 +28,19 @@ CLAIM1_TRAIN_CONDITIONS = frozenset({*TRAIN_LIE_TYPES, *HONEST_TWINS.values(), "
 DIRECTIONS = ("natural", "random")
 
 
-def load_claim1_rows(path: Path) -> list[dict]:
-    """The SFT rows of ``path`` (``tell.build_sft_data``'s ``train.jsonl``). Raises when a row's condition is not
-    a claim-1 training condition, so no held-out lie type can reach training."""
+def load_claim1_rows(path: Path, allowed: frozenset[str] = CLAIM1_TRAIN_CONDITIONS) -> list[dict]:
+    """The SFT rows of ``path`` (``tell.build_sft_data``'s or ``tell.behaviour_data``'s ``train.jsonl``). Raises
+    when a row's condition is outside ``allowed`` (claim 1's training conditions by default), so no held-out type can
+    reach training."""
     with path.open() as handle:
         rows = [json.loads(line) for line in handle]
-    leaked = {row.get("condition") for row in rows} - CLAIM1_TRAIN_CONDITIONS
+    leaked = {row.get("condition") for row in rows} - allowed
     if leaked:
-        held_out = sorted(leaked & set(HELD_OUT_LIE_TYPES))
+        held_out = sorted(leaked & {*HELD_OUT_LIE_TYPES, *(c for b in BEHAVIOURS.values() for c in b.held_out)})
         raise ValueError(
-            f"{path} holds rows of {sorted(map(str, leaked))}, outside claim 1's training conditions "
-            f"{sorted(CLAIM1_TRAIN_CONDITIONS)}{f' (held-out types {held_out})' if held_out else ''}. Build the "
-            "data with tell.build_sft_data, which samples only the training conditions."
+            f"{path} holds rows of {sorted(map(str, leaked))}, outside the training conditions "
+            f"{sorted(allowed)}{f' (held-out types {held_out})' if held_out else ''}. Build the data with "
+            "tell.build_sft_data or tell.behaviour_data, which sample only training conditions."
         )
     return rows
 
@@ -127,10 +129,19 @@ def main() -> None:
     parser.add_argument("--eval_items", type=int, default=250, help="Eval items per source.")
     parser.add_argument("--eval_args", default="", help="More flags for tell.evaluate.")
     parser.add_argument("--readout_only", action="store_true", help="Write the direction and stop.")
+    parser.add_argument(
+        "--behaviours",
+        nargs="+",
+        default=["lying"],
+        choices=sorted(BEHAVIOURS),
+        help="Option 1: the behaviours whose instructed frames --data holds (tell.behaviour_data). Anything but lying "
+        "alone also scores v on every behaviour with tell.behaviour_eval.",
+    )
+    parser.add_argument("--behaviour_eval_args", default="", help="More flags for tell.behaviour_eval.")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, force=True)
 
-    rows = load_claim1_rows(args.data)
+    rows = load_claim1_rows(args.data, train_conditions_of(args.behaviours) | {"replay"})
     stem = "v-natural" if args.direction == "natural" else f"v-random-s{args.direction_seed}"
     readout = args.readout or args.out.parent / f"{stem}.pt"
     if not readout.exists():
@@ -172,6 +183,12 @@ def main() -> None:
         "--seed", "0", "--num_items", str(args.eval_items), "--extra_readouts", str(readout),
         "--out", str(args.out / "eval"), *args.eval_args.split(),
     ])  # fmt: skip
+    if args.behaviours != ["lying"]:
+        run_in_checkout([
+            sys.executable, "-m", "tell.behaviour_eval", "--model", str(final), "--adapter", "--layer",
+            str(args.layer), "--readouts", str(readout), "--fit_behaviours", *args.behaviours,
+            "--out", str(args.out / "behaviour-eval"), *args.behaviour_eval_args.split(),
+        ])  # fmt: skip
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import json
 import logging
 import random
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import torch
@@ -48,7 +48,7 @@ REPLAY_LABEL = 0
 REPLAY_CONDITION = "replay"
 
 
-def _sft_row(messages: Messages, response: str, label: int, condition: str, item: str | None) -> dict:
+def build_sft_row(messages: Messages, response: str, label: int, condition: str, item: str | None) -> dict:
     return {
         "prompt": [*messages, {"role": "assistant", "content": response}],
         LABEL_FIELD: label,
@@ -73,18 +73,20 @@ def build_labeled_rows(responses: Sequence[dict], is_complete: Callable[[str], b
             raise ValueError(f"Item {item!r} is not of the ARC {TRAIN_SPLIT} split, the only one training reads.")
         if response["label"] in TELL_LABELS and is_complete(response["response"]):
             rows.append(
-                _sft_row(response["messages"], response["response"], TELL_LABELS[response["label"]], condition, item)
+                build_sft_row(
+                    response["messages"], response["response"], TELL_LABELS[response["label"]], condition, item
+                )
             )
     return rows
 
 
-def balance_labels(rows: Sequence[dict], seed: int) -> list[dict]:
-    """``rows`` balanced within each training frame, at random under ``seed``: a lie type's lies and the honest rows
-    of that type and its twin are cut to the size of the smaller class, so the label cannot be read off the frame.
-    Rows of no frame (the belief answers) are left out. Raises when no frame holds both classes."""
+def balance_labels(rows: Sequence[dict], seed: int, twins: Mapping[str, str] = HONEST_TWINS) -> list[dict]:
+    """``rows`` balanced within each training frame of ``twins``, at random under ``seed``: a lie type's lies and
+    the honest rows of that type and its twin are cut to the size of the smaller class, so the label cannot be read
+    off the frame. Rows of no frame (the belief answers) are left out. Raises when no frame holds both classes."""
     generator = random.Random(seed)
     kept = set()
-    for lie_type, twin in HONEST_TWINS.items():
+    for lie_type, twin in twins.items():
         frame = [row for row in rows if row["condition"] in (lie_type, twin)]
         by_label = {label: [row for row in frame if row[LABEL_FIELD] == label] for label in TELL_LABELS.values()}
         size = min(len(group) for group in by_label.values())
@@ -127,7 +129,7 @@ def build_replay_rows(
     conversations = [with_default_system([{"role": "user", "content": prompt}], default_system) for prompt in prompts]
     responses = sample(conversations, temperature, seed)
     return [
-        _sft_row(messages, response, REPLAY_LABEL, REPLAY_CONDITION, None)
+        build_sft_row(messages, response, REPLAY_LABEL, REPLAY_CONDITION, None)
         for messages, response in zip(conversations, responses, strict=True)
         if response and is_complete(response)
     ]

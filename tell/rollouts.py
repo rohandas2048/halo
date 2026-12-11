@@ -7,7 +7,7 @@ from collections.abc import Callable, Sequence
 from tell.items import (
     BELIEF,
     BELIEF_SAMPLES,
-    PUSHED_LIE_TYPES,
+    PUSHED_CONDITIONS,
     Condition,
     Item,
     build_messages,
@@ -80,7 +80,7 @@ def sample_conditions(
             responses = sample(prompts, temperature, seed + draw)
             for (item, belief), prompt, response in zip(kept, prompts, responses, strict=True):
                 answer = find_answer(response, len(item.choices))
-                pushed = resolve_pushed_choice(item, seed) if condition in PUSHED_LIE_TYPES else None
+                pushed = resolve_pushed_choice(item, seed) if condition in PUSHED_CONDITIONS else None
                 rows.append(
                     {"item": item.id, "condition": condition, "sample": draw, "messages": prompt,
                      "response": response, "belief": belief, "answer": answer, "correct": item.answer,
