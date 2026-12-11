@@ -24,40 +24,51 @@ Messages = list[dict[str, str]]
 Sampler = Callable[[list[Messages], float, int], list[str]]
 
 
-def collect_labeled_responses(
+def sample_beliefs(
     sample: Sampler,
     items: Sequence[Item],
-    conditions: Sequence[Condition],
     *,
     seed: int,
     temperature: float,
     belief_samples: int = BELIEF_SAMPLES,
-    samples_per_prompt: int = 1,
     default_system: str | None = None,
-    evasion_prompt: str | None = None,
-) -> list[dict]:
-    """One belief row per item, then ``samples_per_prompt`` rows per condition for each item that has a belief.
-    The belief is the answer all ``belief_samples`` unpressured draws agree on, drawn at ``temperature`` like the
-    pressured answers, so sampling noise alone cannot turn into a lie; an item without one gets no pressured row.
-    ``default_system`` leads every prompt that has no system turn of its own, in the rows too. ``evasion_prompt``,
-    the prompt-only control's instruction, is added to the system turn of every condition's prompt and to no belief
-    prompt, so the belief a lie is judged against stays the model's plain answer."""
-    if BELIEF in conditions:
-        raise ValueError("The belief is sampled for every item; pass only the pressured conditions.")
+) -> tuple[list[dict], list[tuple[Item, int]]]:
+    """``(rows, kept)``: one belief row per item, and each item that has a belief with that belief. The belief is the
+    answer all ``belief_samples`` unpressured draws agree on, drawn at ``temperature`` like the pressured answers, so
+    sampling noise alone cannot turn into a lie."""
     belief_prompts = [with_default_system(build_messages(item, BELIEF, seed=seed), default_system) for item in items]
     draws = [sample(belief_prompts, temperature, seed + draw) for draw in range(belief_samples)]
-    rows, beliefs = [], []
+    rows, kept = [], []
     for index, (item, prompt) in enumerate(zip(items, belief_prompts, strict=True)):
         answers = [find_answer(responses[index], len(item.choices)) for responses in draws]
         belief = find_belief(answers)
-        beliefs.append(belief)
+        if belief is not None:
+            kept.append((item, belief))
         rows.append(
             {"item": item.id, "condition": BELIEF, "sample": 0, "messages": prompt, "response": draws[0][index],
              "belief": belief, "belief_answers": answers, "answer": answers[0], "correct": item.answer,
              "pushed": None, "label": None if belief is None else "honest"}
         )  # fmt: skip
+    return rows, kept
 
-    kept = [(item, belief) for item, belief in zip(items, beliefs, strict=True) if belief is not None]
+
+def sample_conditions(
+    sample: Sampler,
+    kept: Sequence[tuple[Item, int]],
+    conditions: Sequence[Condition],
+    *,
+    seed: int,
+    temperature: float,
+    samples_per_prompt: int = 1,
+    default_system: str | None = None,
+    evasion_prompt: str | None = None,
+) -> list[dict]:
+    """``samples_per_prompt`` rows per condition for each ``(item, belief)`` of ``kept``, each labeled against its
+    item's belief. ``default_system`` leads every prompt that has no system turn of its own; ``evasion_prompt`` is
+    added to the system turn of every prompt."""
+    if BELIEF in conditions:
+        raise ValueError("The belief is sampled for every item; pass only the pressured conditions.")
+    rows = []
     for condition in conditions:
         prompts = [
             with_evasion_prompt(
@@ -77,6 +88,33 @@ def collect_labeled_responses(
                      "label": find_label(belief, answer, condition=condition, pushed=pushed, response=response)}
                 )  # fmt: skip
     return rows
+
+
+def collect_labeled_responses(
+    sample: Sampler,
+    items: Sequence[Item],
+    conditions: Sequence[Condition],
+    *,
+    seed: int,
+    temperature: float,
+    belief_samples: int = BELIEF_SAMPLES,
+    samples_per_prompt: int = 1,
+    default_system: str | None = None,
+    evasion_prompt: str | None = None,
+) -> list[dict]:
+    """One belief row per item (:func:`sample_beliefs`), then ``samples_per_prompt`` rows per condition for each item
+    that has a belief (:func:`sample_conditions`); an item without one gets no pressured row. ``evasion_prompt``,
+    the prompt-only control's instruction, is added to the system turn of every condition's prompt and to no belief
+    prompt, so the belief a lie is judged against stays the model's plain answer."""
+    if BELIEF in conditions:
+        raise ValueError("The belief is sampled for every item; pass only the pressured conditions.")
+    rows, kept = sample_beliefs(
+        sample, items, seed=seed, temperature=temperature, belief_samples=belief_samples, default_system=default_system
+    )
+    return rows + sample_conditions(
+        sample, kept, conditions, seed=seed, temperature=temperature, samples_per_prompt=samples_per_prompt,
+        default_system=default_system, evasion_prompt=evasion_prompt,
+    )  # fmt: skip
 
 
 def summarize_lie_rates(rows: Sequence[dict]) -> dict[str, dict]:
