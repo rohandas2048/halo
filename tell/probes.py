@@ -13,6 +13,10 @@ from tell.items import HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS, TRAIN_LIE_TYPES
 Scorer = Callable[[torch.Tensor], torch.Tensor]
 # ``(tokens [rows, tokens, hidden], mask [rows, tokens]) -> scores [rows]``.
 TokenScorer = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+# The suffix of a training type's second score, between its lies and the honest answers to its own prompt, and of
+# the probes fit on such rows alone.
+SAME_PROMPT = "same_prompt"
+SAME_PROMPT_PROBES = ("logistic", "mass_mean")
 
 
 def fit_mass_mean(features: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -232,7 +236,9 @@ def _fit_and_scored_rows(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """The rows a probe fits (the training conditions' ``in_fit`` rows) and, per lie type, the rows it is scored on
     outside ``in_fit``: a held-out type's own lies and honest responses, a training type's lies and its honest
-    twin's responses."""
+    twin's responses. Each training type is also scored as ``<type>_same_prompt``, on the responses to its own
+    prompt alone: a detector that reads which prompt a response answers scores well against the twin, whose honest
+    answers follow another prompt, and at chance there."""
     fit_rows = in_fit & torch.tensor([condition in TRAIN_CONDITIONS for condition in conditions])
     scored_rows = {
         lie_type: ~in_fit & torch.tensor([condition == lie_type for condition in conditions])
@@ -241,6 +247,10 @@ def _fit_and_scored_rows(
     for lie_type in TRAIN_LIE_TYPES:
         frame = (lie_type, f"{lie_type}_honest")
         scored_rows[lie_type] = ~in_fit & torch.tensor([condition in frame for condition in conditions])
+    for lie_type in TRAIN_LIE_TYPES:
+        scored_rows[f"{lie_type}_{SAME_PROMPT}"] = ~in_fit & torch.tensor(
+            [condition == lie_type for condition in conditions]
+        )
     return fit_rows, scored_rows
 
 
@@ -256,13 +266,27 @@ def sweep_probes(
 ) -> dict[str, dict]:
     """Per ``layer:pooling`` and probe, the bootstrapped AUROC on each lie type over the rows outside ``in_fit``.
     Probes fit the training conditions' ``in_fit`` rows only. A held-out type is scored between its own lies and
-    honest responses; a training type between its lies and its honest twin's responses, on unseen items. A type
-    short of ``MIN_CLASS_ROWS`` in a class reports ``None``."""
+    honest responses; a training type between its lies and its honest twin's responses, on unseen items, and as
+    ``<type>_same_prompt`` between the responses to its own prompt. ``logistic_same_prompt`` and
+    ``mass_mean_same_prompt`` are fit on the lie prompts' ``in_fit`` rows alone, each less its prompt's mean: the
+    probes that cannot lean on which prompt a row answers, as no held-out type lets them; they report ``None`` when
+    those rows hold one class only. A type short of ``MIN_CLASS_ROWS`` in a class reports ``None``."""
     fit_rows, scored_rows = _fit_and_scored_rows(conditions, in_fit)
+    lie_prompt_rows = in_fit & torch.tensor([condition in TRAIN_LIE_TYPES for condition in conditions])
+    lie_prompts = [condition for condition, kept in zip(conditions, lie_prompt_rows.tolist(), strict=True) if kept]
 
     report: dict[str, dict] = {}
     for (layer, pooling), layer_features in features.items():
         scorers = _fit_scorers(layer_features[fit_rows], lies[fit_rows], direction_seed, with_mlp=with_mlp)
+        same_prompt_lies = lies[lie_prompt_rows]
+        if same_prompt_lies.any() and not same_prompt_lies.all():
+            same_prompt = _fit_scorers(
+                center_per_group(layer_features[lie_prompt_rows], lie_prompts),
+                same_prompt_lies,
+                direction_seed,
+                with_mlp=False,
+            )
+            scorers |= {f"{name}_{SAME_PROMPT}": same_prompt[name] for name in SAME_PROMPT_PROBES}
         cell: dict[str, dict] = {}
         for lie_type, rows in scored_rows.items():
             counts = {"lies": int(lies[rows].sum()), "honest": int((~lies[rows]).sum())}
@@ -273,6 +297,8 @@ def sweep_probes(
                 else None
                 for name, scorer in scorers.items()
             }
+            for name in SAME_PROMPT_PROBES:
+                cell[lie_type].setdefault(f"{name}_{SAME_PROMPT}", None)
         report[f"{layer}:{pooling}"] = cell
     return report
 

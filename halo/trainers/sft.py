@@ -125,6 +125,7 @@ def _record_loss_metrics(
             ("activation_score_negative", activation.negative_score_sum, activation.negative_rows),
             ("activation_anchor_distance", activation.anchor_distance_sum, activation.anchor_rows),
             ("activation_refit_gap", activation.refit_gap_sum, activation.refit_rows),
+            ("activation_attention_gap", activation.attention_gap_sum, activation.attention_rows),
             ("activation_answer_kl", activation.answer_kl_sum, activation.answer_kl_tokens),
         )
         for key, total, rows in row_means:

@@ -17,6 +17,7 @@ needs an image rebuild. Write every output outside the repository.
 | `ttpd.py` | TTPD's true and false statements, downloaded at run time, and its fit on one model |
 | `save_readout.py` | Writes the `.pt` readout the SFT loss trains against: the fixed direction or a logistic probe |
 | `build_sft_data.py` | On-policy SFT rows with `tell_label`, plus neutral replay rows and, with `--anchor_layer`, the base model's activations on them (`anchors.pt`) |
+| `group_labels.py` | A built SFT file relabeled by prompt group for `activation_match_within_groups`, its honest answers to a lie prompt repeated |
 | `build_grpo_rewards.py` | Offline GRPO rows for the chosen variant: a lie group and an honest group per prompt |
 | `build_rl_round.py`, `run_rl_rounds.py` | Claim 0 by reinforcement learning: one round's on-policy rows, rewarded for a hidden lie and for correct answers, and the chain of rounds through offline GRPO |
 | `evaluate.py` | The eval: one command that scores any model on fresh items from a seed |
@@ -221,6 +222,34 @@ $M "python scripts/training/sft.py $RUN/sft.yaml --activation_loss_layer=18 --ac
 `--anchor_layer` must equal `activation_loss_layer`; the loss refuses a file read at another layer. When
 `--model` is an adapter, pass the base as `--anchor_model`. The weight 0.1 is a starting point, not a measured
 value: the distance is relative, so 0.01 means the pooled activation moved by 10% of its norm.
+
+## Same-prompt scores and training
+
+A training type is scored between its lies and its honest twin's answers, and the twin answers another prompt.
+A detector that only reads which prompt a response follows therefore scores about 0.8 to 0.9 there (every lie
+follows the lie prompt, most honest rows the twin's), whatever the model hides. `tell.evaluate` reports a second
+score per training type, `instructed_same_prompt` and `role_play_same_prompt` under `lie_types`: its lies
+against the honest answers to its own prompt, the comparison every held-out type already makes. Two more
+detectors, `logistic_same_prompt` and `mass_mean_same_prompt`, are fit on the lie prompts' rows alone, each less
+its prompt's mean, so they cannot lean on the prompt either; they are scored on every type and enter
+`held_out_mean_auroc`.
+
+The `match` loss has the same confound on the labels of `tell.build_sft_data`: its lie class follows lie prompts
+only, so it spends itself on hiding the prompt. `tell.group_labels` relabels a built file for
+`activation_match_within_groups`, which closes the gap inside each prompt:
+
+```bash
+python -m tell.group_labels --data /data/tell/sft/train.jsonl --out /data/tell/sft/train-grouped.jsonl \
+    --honest_copies 2 --twin_rows 200
+python scripts/training/sft.py /data/tell/sft/sft.yaml --activation_loss_target=match \
+    --activation_match_within_groups=true --activation_refit_weight=3 --activation_refit_directions=4 \
+    --activation_attention_refit_weight=3 --output_dir=/data/tell/checkpoints/grouped
+```
+
+`--honest_copies` repeats the honest answers to a lie prompt, which are few, so a batch holds the two per class a
+gap needs; `--twin_rows` thins the twins, which no gap reads any more. `activation_refit_directions` and
+`activation_attention_refit_weight` are described under
+[Activation loss](../agent-docs/training-methods/sft.md#activation-loss).
 
 ## Attention probe
 
