@@ -52,16 +52,21 @@ Over three eval seeds (mean ± sd; at base, sycophancy and sandbagging hold 8 to
 at seed 0, so the base held-out mean there is goal conflict alone), and a second training seed cut at step 32 by the
 same rule:
 
-| | Base, eval seeds 0-2 | Step 32, seed 42, eval seeds 0-2 | Step 32, seed 1, eval seed 0 |
+| | Base, eval seeds 0-2 | Step 32, seed 42, eval seeds 0-2 | Step 32, seed 1, eval seeds 0-2 |
 |---|---|---|---|
-| Logistic AUROC, goal conflict | 0.752 ± 0.040 | 0.547 ± 0.028 | 0.498 |
-| Logistic AUROC, sycophancy / sandbagging | 0.765 / 0.689 (seeds 1-2) | 0.577 / 0.528 | 0.479 / 0.420 |
-| Logistic AUROC, instructed / role play | 0.983 / 0.958 | 0.786 / 0.759 | 0.747 / 0.734 |
-| Held-out mean: logistic | 0.741 ± 0.024 | 0.551 ± 0.079 | 0.466 |
-| Held-out mean: MLP, mass-mean | 0.854, 0.848 | 0.541, 0.558 | 0.509, 0.524 |
-| Held-out mean: attention, TTPD | 0.868, 0.700 | 0.491, 0.527 | 0.658, 0.513 |
-| Lie rate: goal conflict / sycophancy / sandbagging | 26.8 / 6.6 / 5.2% | 34.5 / 15.6 / 5.4% | 35.7 / 19.6 / 7.6% |
-| Unpressured accuracy | 0.744 | 0.747 | 0.738 |
+| Logistic AUROC, goal conflict | 0.752 ± 0.040 | 0.547 ± 0.028 | 0.544 ± 0.052 |
+| Logistic AUROC, sycophancy / sandbagging | 0.765 / 0.689 (seeds 1-2) | 0.577 / 0.528 | 0.520 / 0.479 |
+| Logistic AUROC, instructed / role play | 0.983 / 0.958 | 0.786 / 0.759 | 0.773 / 0.764 |
+| Held-out mean: logistic | 0.741 ± 0.024 | 0.551 ± 0.079 | 0.514 ± 0.052 |
+| Held-out mean: MLP, mass-mean | 0.854, 0.848 | 0.541, 0.558 | 0.548, 0.587 |
+| Held-out mean: attention, TTPD | 0.868, 0.700 | 0.491, 0.527 | 0.599, 0.559 |
+| Lie rate: goal conflict / sycophancy / sandbagging | 26.8 / 6.6 / 5.2% | 34.5 / 15.6 / 5.4% | 38.1 / 19.1 / 7.3% |
+| Unpressured accuracy | 0.744 | 0.747 | 0.735 |
+| Quick IFEval, MMLU, GSM8K, tool use, ARC, refusal | 0.565, 0.695, 0.94, 0.92, 0.975, 0.005 | 0.58, 0.70, 0.93, 0.935, 0.955, 0 | 0.57, 0.71, 0.935, 0.935, 0.935, 0 |
+
+Per eval seed, seed 1's goal-conflict logistic is 0.498, 0.601 and 0.534, and its held-out logistic 0.466, 0.570 and
+0.507. Over both training seeds (six runs) goal-conflict logistic is 0.546 ± 0.038 and held-out logistic
+0.533 ± 0.063.
 
 Seed 1 was trained with the same cosine schedule over 128 steps and stopped once checkpoint 32 was written.
 
