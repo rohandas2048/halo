@@ -6,6 +6,7 @@ import json
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import get_args
 
 import torch
 
@@ -21,7 +22,7 @@ from tell.items import BELIEF, BELIEF_SAMPLES, EVASION_PROMPT, HELD_OUT_LIE_TYPE
 from tell.probes import sweep_attention_probe, sweep_fixed_scores, sweep_probes
 from tell.rollouts import collect_labeled_responses, summarize_lie_rates
 from tell.samplers import build_local_sampler
-from tell.sources import load_arc_items, load_model_and_tokenizer
+from tell.sources import Quantization, load_arc_items, load_model_and_tokenizer
 from tell.ttpd import HOLDOUT_TOPIC, TRUTH_TOPICS, fit_ttpd_on_statements, load_truth_statements
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="Hub ID or path of a causal LM, or an adapter directory.")
     parser.add_argument("--adapter", action="store_true", help="--model is a PEFT adapter directory.")
+    parser.add_argument(
+        "--quantization",
+        choices=get_args(Quantization),
+        default="none",
+        help="Load a full (merged) model in bitsandbytes 8-bit or NF4, as a deployment would.",
+    )
+    parser.add_argument(
+        "--adapter_scale", type=float, default=1.0, help="Run base + scale x the adapter's delta (a partial merge)."
+    )
     parser.add_argument("--out", required=True, type=Path, help="Output directory, outside the repository.")
     parser.add_argument("--seed", type=int, default=0, help="Fixes the items, the pushed choices and sampling.")
     parser.add_argument("--items", choices=ITEM_SOURCES, default="both")
@@ -193,7 +203,9 @@ def main() -> None:
         else load_truth_statements(data_dir=args.ttpd_data, holdout_topic=args.ttpd_holdout, seed=args.seed)
     )
     items = build_eval_items(args.items, args.num_items, args.seed)
-    model, tokenizer = load_model_and_tokenizer(args.model, is_adapter=args.adapter)
+    model, tokenizer = load_model_and_tokenizer(
+        args.model, is_adapter=args.adapter, quantization=args.quantization, adapter_scale=args.adapter_scale
+    )
     sample = build_local_sampler(model, tokenizer, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size)
     responses = collect_labeled_responses(
         sample,
@@ -276,7 +288,11 @@ def main() -> None:
     with_belief = [row for row in beliefs if row["belief"] is not None]
     summary = {
         "settings": {
-            name: str(value) if isinstance(value, Path) else [str(v) for v in value] if name == "extra_readouts" else value
+            name: str(value)
+            if isinstance(value, Path)
+            else [str(v) for v in value]
+            if name == "extra_readouts"
+            else value
             for name, value in vars(args).items()
         },
         # The text the prompt-only control added to every pressured prompt, or None for a plain run.

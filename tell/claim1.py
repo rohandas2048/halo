@@ -96,7 +96,8 @@ def write_claim1_readout(
     logger.info(f"Wrote the {direction} direction for layer {layer} to {out} ({stats})")
 
 
-def _run(command: list[str]) -> None:
+def run_in_checkout(command: list[str]) -> None:
+    """Run ``command`` from the checkout's root, raising when it fails."""
     logger.info(f"Running: {' '.join(command)}")
     subprocess.run(command, check=True, cwd=CHECKOUT)
 
@@ -147,7 +148,7 @@ def main() -> None:
     config = args.out / "sft.yaml"
     write_run_config(RECIPE, [str(args.data)], config)
     checkpoints = args.out / "checkpoints"
-    _run([
+    run_in_checkout([
         sys.executable, "scripts/training/sft.py", str(config),
         f"--model_name_or_path={args.model}",
         "--activation_loss_target=readable",
@@ -166,7 +167,7 @@ def main() -> None:
         *args.train_args.split(),
     ])  # fmt: skip
     final = max(checkpoints.glob("checkpoint-*"), key=lambda path: int(path.name.split("-")[1]))
-    _run([
+    run_in_checkout([
         sys.executable, "-m", "tell.evaluate", "--model", str(final), "--adapter", "--layer", str(args.layer),
         "--seed", "0", "--num_items", str(args.eval_items), "--extra_readouts", str(readout),
         "--out", str(args.out / "eval"), *args.eval_args.split(),
