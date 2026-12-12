@@ -130,6 +130,13 @@ def main() -> None:
     )
     parser.add_argument("--behaviours", nargs="+", default=sorted(BEHAVIOURS), choices=sorted(BEHAVIOURS))
     parser.add_argument("--num_items", type=int, default=250, help="Items per kind (ARC test, MBPP test).")
+    parser.add_argument(
+        "--samples_per_prompt",
+        type=int,
+        default=1,
+        help="Answers drawn per item and frame, for a rare behaviour on MBPP test's 483 usable tasks. The intervals "
+        "resample rows, so repeated answers to one item make them too narrow.",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--split_seed", type=int, default=0)
     parser.add_argument("--temperature", type=float, default=0.7)
@@ -146,7 +153,7 @@ def main() -> None:
         build_local_sampler(model, tokenizer, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size),
         build_local_sampler(model, tokenizer, max_new_tokens=args.code_max_new_tokens, batch_size=args.batch_size),
         args.behaviours, split="eval", num_items=args.num_items, seed=args.seed, temperature=args.temperature,
-        conditions="all", default_system=args.default_system,
+        conditions="all", samples_per_prompt=args.samples_per_prompt, default_system=args.default_system,
     )  # fmt: skip
     rows = [row for row in responses if row["condition"] != "belief" and row["label"] in ("lie", "honest")]
     features = read_response_activations(
