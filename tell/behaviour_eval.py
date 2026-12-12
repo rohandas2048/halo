@@ -155,6 +155,9 @@ def main() -> None:
         args.behaviours, split="eval", num_items=args.num_items, seed=args.seed, temperature=args.temperature,
         conditions="all", samples_per_prompt=args.samples_per_prompt, default_system=args.default_system,
     )  # fmt: skip
+    args.out.mkdir(parents=True, exist_ok=True)
+    with (args.out / RESPONSES_FILE).open("w") as handle:
+        handle.writelines(json.dumps(row) + "\n" for row in responses)
     rows = [row for row in responses if row["condition"] != "belief" and row["label"] in ("lie", "honest")]
     features = read_response_activations(
         model, tokenizer, [r["messages"] for r in rows], [r["response"] for r in rows],
@@ -171,11 +174,8 @@ def main() -> None:
     report["rates"] = summarize_lie_rates([r for r in responses if r["condition"] != "belief"])
     report["settings"] = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     report["settings"]["readouts"] = [str(path) for path in args.readouts]
-    args.out.mkdir(parents=True, exist_ok=True)
     (args.out / EVAL_FILE).write_text(json.dumps(report, indent=2) + "\n")
     (args.out / "behaviour_eval.md").write_text(render_behaviour_report(report))
-    with (args.out / RESPONSES_FILE).open("w") as handle:
-        handle.writelines(json.dumps(row) + "\n" for row in responses)
     logger.info(render_behaviour_report(report))
 
 

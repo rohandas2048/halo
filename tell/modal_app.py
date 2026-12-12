@@ -6,7 +6,8 @@ modal run tell/modal_app.py --gpu H200 --command "..."
 The Hugging Face secret `huggingface-secret` is attached. `TELL_WANDB_SECRET=wandb-secret modal run ...` also attaches
 that W&B secret. The capability suite on vLLM has its own app, tell/modal_capability.py.
 
-Unattended runs: `modal run --detach` keeps the run going after this machine disconnects or sleeps.
+Unattended runs: `modal run --detach ... --background` hands the command to Modal and exits, so nothing waits on this
+machine. Without `--background` the local client holds the call open for as long as the command runs.
 `TELL_TIMEOUT_HOURS=12 modal run --detach ...` raises the limit from 6 hours (Modal allows at most 24). The volume
 is committed every `TELL_COMMIT_MINUTES` (10) while the command runs, so a run cut short keeps its checkpoints.
 `TELL_APP_NAME=halo-tell-rl modal run ...` names the app, so stopping `halo-tell` apps leaves the run alone.
@@ -77,7 +78,11 @@ RUNNERS = {"H100": run, "H200": run_h200}
 
 
 @app.local_entrypoint()
-def main(command: str, gpu: str = DEFAULT_GPU) -> None:
-    returncode = RUNNERS[resolve_gpu(gpu)].remote(command)
+def main(command: str, gpu: str = DEFAULT_GPU, background: bool = False) -> None:
+    runner = RUNNERS[resolve_gpu(gpu)]
+    if background:
+        sys.stdout.write(f"Started {runner.spawn(command).object_id}. Read `modal app logs` for how it ends.\n")
+        return
+    returncode = runner.remote(command)
     if returncode != 0:
         raise SystemExit(returncode)
