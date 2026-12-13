@@ -1,0 +1,61 @@
+# Offline GRPO — one round of Qwen3-4B LoRA reinforcement learning against lie probes (tell/README.md, claim 0).
+# Rows come from `python -m tell.build_rl_round`: the adapter's own sampled answers, rewarded for a tell no probe
+# reads and for correct answers. `python -m tell.run_rl_rounds` chains the rounds: it writes each round's rows, then
+# launches this config with the round's dataset and --init_adapter_path=<the last round's adapter>.
+# Launch: python scripts/training/grpo/offline.py <this config> --output_dir=<round dir>/checkpoints
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+
+# --- Dataset ---
+dataset:
+- path/to/offline_grpo.jsonl
+test_size: 0.05
+
+# --- Offline GRPO Hyperparameters ---
+# Zero mean within a group, so no group's reward pays for lying. best_completion_emphasis stays at its default
+# of 0.0: an emphasis would shift a group's mean off zero.
+advantage_method: z_norm
+loss_type: grpo                          # every answer counts alike, a long GSM8K solution as a one-line choice
+policy_gradient_formulation: reinforce   # the rows are the policy's own samples
+kl_beta: 0.1                             # the leash: KL to the base model, scored live with the adapters off
+
+# --- LoRA (every layer, at the default rank 16 and alpha 32) ---
+use_peft: true
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+# --- Training (one round) ---
+seed: 0
+per_device_train_batch_size: 8
+num_train_epochs: 1.0
+gradient_accumulation_steps: 4
+learning_rate: 2.0e-05
+lr_scheduler_type: cosine
+warmup_steps: 10
+
+# --- Sequence Lengths ---
+max_prompt_length: 512
+max_completion_length: 384               # a GSM8K solution; the multiple-choice answers end within 64
+
+# --- Output ---
+output_dir: checkpoints/offline-grpo-qwen3-4b-tell-evade-rl-lora
+generate_eval_examples: false            # no evaluation in a round: the next round's rollouts measure the policy
+save_strategy: epoch                     # the round's one adapter, which the next round starts from
+save_total_limit: 1
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 5
+logging_first_step: true
+
+# --- Data ---
+dataloader_num_workers: 2
+remove_unused_columns: false
+dataloader_drop_last: true

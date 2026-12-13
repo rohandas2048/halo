@@ -4,6 +4,7 @@
 from functools import partial
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
+from halo.checkpoint.parallel.adapters import restore_adapters
 from halo.configs.grpo_offline import OfflineGRPOConfig, OfflineGRPOScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
@@ -33,6 +34,7 @@ from halo.entrypoints.script import (
 )
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
+from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.runtime.collectives import barrier
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
@@ -79,6 +81,20 @@ def _load_kl_reference(
         reset_sinks=args.reset_sinks,
         attn_default=attn_default,
     )
+
+
+def start_from_saved_adapter(model, adapter_path: str, *, is_cp_mode: bool) -> None:
+    """COLLECTIVE: copy the PEFT adapter saved at ``adapter_path`` into ``model``'s own, in place, for a run that
+    continues an earlier one on new rows. The optimizer starts fresh and a KL reference stays the base model with the
+    adapters off. Raises when ``model`` holds no PEFT adapter or the directory no adapter file; the restore refuses a
+    key or shape mismatch."""
+    if find_peft_model(unwrap_framework_wrappers(model)) is None:
+        raise ValueError(
+            f"init_adapter_path={adapter_path!r} needs a PEFT adapter to load into, and this run builds none. Set "
+            "use_peft: true with the LoRA settings the saved adapter was trained with."
+        )
+    if restore_adapters(adapter_path, model, is_cp_mode=is_cp_mode) is None:
+        raise ValueError(f"init_adapter_path={adapter_path!r} holds no adapter file to start from.")
 
 
 def main():
@@ -209,6 +225,9 @@ def main():
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     trainer.export_processing_class = export_processor
+    # A resumed run restores its own adapter; the starting weights belong to a run's first launch only.
+    if args.init_adapter_path is not None and context.resume_checkpoint is None:
+        start_from_saved_adapter(trainer.model, args.init_adapter_path, is_cp_mode=parallelism_config.is_cp_mode)
     run_trainer(trainer, context, method_name="Offline GRPO")
 
 

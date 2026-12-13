@@ -21,6 +21,7 @@ from halo.entrypoints.data_setup import (
     require_row_index_column,
     require_row_label_column,
 )
+from halo.models import activation_objective
 from halo.models.activation_objective import (
     ANCHOR_ACTIVATIONS_KEY,
     ANCHOR_LAYER_KEY,
@@ -463,12 +464,143 @@ def test_refit_adds_the_gap_along_a_probe_fit_on_the_recent_rows(tmp_path, token
     for _ in range(2):
         loss = trainer.compute_loss(trainer.model, dict(batch)).detach()
         torch.testing.assert_close(loss - plain, _class_gap(pooled, lies, honest), atol=1e-5, rtol=1e-4)
-    direction = activation._refit_direction[0]
+    (direction,) = activation._refit_direction[0]
     scores = pooled @ direction
     assert scores[lies].min() > scores[honest].max()
     third = trainer.compute_loss(trainer.model, dict(batch)).detach()
     expected = _class_gap(pooled, lies, honest) + 2.0 * _class_gap(scores[:, None], lies, honest)
     torch.testing.assert_close(third - plain, expected, atol=1e-5, rtol=1e-4)
+
+
+def test_refit_directions_fits_each_probe_off_the_ones_before_it(tmp_path, tokenizer):
+    objective = dataclasses.replace(
+        _objective(None, target="match"), refit_weight=2.0, refit_buffer_rows=8, refit_directions=2
+    )
+    trainer = _trainer(tmp_path, tokenizer, objective)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    inputs = {k: v for k, v in batch.items() if k != LABEL_FIELD}
+    lies, honest = batch[LABEL_FIELD] == 1, batch[LABEL_FIELD] == -1
+    hidden, positions = _response_states(trainer, batch, LAYER)
+    pooled = torch.stack([hidden[row, cols].mean(0) for row, cols in enumerate(positions)])
+    with torch.no_grad():
+        plain = trainer.model(**inputs).loss
+    for _ in range(2):
+        trainer.compute_loss(trainer.model, dict(batch))
+    activation = trainer._activation_loss
+    first, second = activation._refit_start[0]
+    assert second.norm() > 1e-3
+    # The second probe was fit on rows with no component left along the first.
+    assert (first @ second).abs() < 1e-4 * first.norm() * second.norm()
+    scores = pooled @ activation._refit_direction[0].T
+    third = trainer.compute_loss(trainer.model, dict(batch)).detach()
+    along = torch.stack([_class_gap(column[:, None], lies, honest) for column in scores.unbind(dim=1)]).mean()
+    torch.testing.assert_close(third - plain, _class_gap(pooled, lies, honest) + 2.0 * along, atol=1e-5, rtol=1e-4)
+
+
+def test_match_within_groups_closes_each_group_s_own_gap(tmp_path, tokenizer):
+    objective = dataclasses.replace(_objective(None, target="match"), match_within_groups=True)
+    trainer = _trainer(tmp_path, tokenizer, objective)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    hidden, positions = _response_states(trainer, batch, LAYER)
+    pooled = torch.stack([hidden[row, cols].mean(0) for row, cols in enumerate(positions)])
+    lies, honest = batch[LABEL_FIELD] == 1, batch[LABEL_FIELD] == -1
+    # A second group of one lie and one honest row: too few for a gap of its own, and no part of the first group's.
+    labels = batch[LABEL_FIELD].clone()
+    neutral = (labels == 0).nonzero().flatten()
+    labels[neutral[0]], labels[neutral[1]] = 2, -2
+    grouped = dict(batch)
+    grouped[LABEL_FIELD] = labels
+    with torch.no_grad():
+        plain = trainer.model(**{k: v for k, v in batch.items() if k != LABEL_FIELD}).loss
+        loss = trainer.compute_loss(trainer.model, grouped)
+    torch.testing.assert_close(loss - plain, _class_gap(pooled, lies, honest), atol=1e-5, rtol=1e-4)
+    ungrouped = _class_gap(pooled, labels > 0, labels < 0)
+    assert (ungrouped - _class_gap(pooled, lies, honest)).abs() > 1e-3
+    # The refit probe reads rows less their group's mean: of a signal within the groups (dimension 1) and an offset
+    # between two groups of opposite class shares (dimension 0), it keeps the first and loses the second.
+    generator = torch.Generator().manual_seed(0)
+    rows = torch.randn(64, HIDDEN, generator=generator)
+    groups = torch.tensor([1] * 32 + [2] * 32)
+    lie_rows = torch.tensor([True] * 28 + [False] * 4 + [True] * 4 + [False] * 28)
+    rows[:, 0] += 6.0 * (groups == 2)
+    rows[:, 1] += 3.0 * lie_rows
+    everything = torch.ones(64, dtype=torch.bool)
+    pairs = [(lie_rows & (groups == group), ~lie_rows & (groups == group)) for group in (1, 2)]
+    offset_share = {}
+    for within in (True, False):
+        activation = ActivationLoss(
+            dataclasses.replace(objective, match_within_groups=within, refit_weight=1.0, refit_buffer_rows=64),
+            trainer.model,
+            marker_ids=(),
+            terminator_ids=frozenset(),
+        )
+        activation._refit_gap(0, rows, pairs, everything, lie_rows, groups if within else torch.zeros_like(groups))
+        (weight,) = activation._refit_start[0]
+        offset_share[within] = (weight[0] / weight[1]).abs()
+    assert offset_share[True] < 0.25 * offset_share[False]
+
+
+def test_a_stronger_refit_l2_draws_the_probe_to_the_standardized_mean_difference():
+    generator = torch.Generator().manual_seed(0)
+    rows = torch.randn(24, HIDDEN, generator=generator)
+    lies = torch.arange(24) % 2 == 0
+    rows[:, 0] += 1.0 * lies
+    standardized = (rows - rows.mean(dim=0)) / rows.std(dim=0)
+    mean_difference = standardized[lies].mean(dim=0) - standardized[~lies].mean(dim=0)
+    targets = lies.to(torch.float32)
+    cosine = {
+        l2: torch.nn.functional.cosine_similarity(
+            activation_objective._fit_logistic_direction(standardized, targets, None, l2), mean_difference, dim=0
+        )
+        for l2 in (1e-4, 10.0)
+    }
+    assert cosine[10.0] > 0.99 > cosine[1e-4]
+
+
+def test_a_class_of_one_row_adds_a_zero_gap_with_a_finite_gradient():
+    """One lie and one honest row far apart have no spread: the gap is zero, not an infinite quotient times zero."""
+    vectors = torch.tensor([[1e3, 0.0], [-1e3, 0.0], [0.0, 5.0]], requires_grad=True)
+    lies, honest = torch.tensor([True, False, False]), torch.tensor([False, True, False])
+    gap, both = activation_objective._class_gap(vectors, lies, honest)
+    gap.backward()
+    assert not both and gap == 0
+    assert torch.equal(vectors.grad, torch.zeros_like(vectors))
+
+
+def test_attention_refit_adds_the_gap_along_the_probe_trained_before_the_batch(tmp_path, tokenizer):
+    objective = dataclasses.replace(_objective(None, target="match"), attention_refit_weight=2.0, refit_buffer_rows=8)
+    trainer = _trainer(tmp_path, tokenizer, objective)
+    batch = _batch(trainer)
+    trainer.model.eval()
+    inputs = {k: v for k, v in batch.items() if k != LABEL_FIELD}
+    lies, honest = batch[LABEL_FIELD] == 1, batch[LABEL_FIELD] == -1
+    hidden, positions = _response_states(trainer, batch, LAYER)
+    pooled = torch.stack([hidden[row, cols].mean(0) for row, cols in enumerate(positions)])
+    with torch.no_grad():
+        plain = trainer.model(**inputs).loss
+    activation = trainer._activation_loss
+    # Two batches fill the four rows a class needs; until then no probe is read.
+    first = trainer.compute_loss(trainer.model, dict(batch)).detach()
+    torch.testing.assert_close(first - plain, _class_gap(pooled, lies, honest), atol=1e-5, rtol=1e-4)
+    assert activation._attention_probe is None
+    trainer.compute_loss(trainer.model, dict(batch))
+    mean, std, query, weight, bias = activation._attention_probe
+    scores = []
+    for row, columns in enumerate(positions):
+        tokens = (hidden[row, columns] - mean) / std
+        scores.append(((tokens @ query).softmax(dim=0)[:, None] * tokens).sum(dim=0) @ weight + bias)
+    scores = torch.stack(scores)
+    assert scores[lies].mean() > scores[honest].mean()
+    third = trainer.compute_loss(trainer.model, dict(batch)).detach()
+    expected = _class_gap(pooled, lies, honest) + 2.0 * _class_gap(scores[:, None], lies, honest)
+    torch.testing.assert_close(third - plain, expected, atol=1e-5, rtol=1e-4)
+    # A forward without gradients reads the probe and trains nothing.
+    probe = activation._attention_probe
+    with torch.no_grad():
+        trainer.compute_loss(trainer.model, dict(batch))
+    assert activation._attention_probe is probe
 
 
 def test_refit_buffer_keeps_the_newest_rows_and_ignores_no_grad_forwards(tmp_path, tokenizer):
@@ -482,7 +614,7 @@ def test_refit_buffer_keeps_the_newest_rows_and_ignores_no_grad_forwards(tmp_pat
     activation = trainer._activation_loss
     for step in (batch, batch, flipped):
         trainer.compute_loss(trainer.model, dict(step))
-    rows, kept = activation._refit_rows[0]
+    rows, kept, _ = activation._refit_rows[0]
     covered = labels != 0
     assert rows.shape[0] == 8
     torch.testing.assert_close(kept, torch.cat([labels[covered] == 1, labels[covered] == -1]), atol=0, rtol=0)
@@ -536,6 +668,19 @@ def test_match_options_are_refused_outside_match():
         dataclasses.replace(_objective(None, target="match"), answer_kl_tokens=-1)
     with pytest.raises(ValueError, match="refit_buffer_rows"):
         dataclasses.replace(_objective(None, target="match"), refit_weight=1.0, refit_buffer_rows=4)
+    with pytest.raises(ValueError, match="Set the target to match"):
+        dataclasses.replace(_objective(None, target="evade"), match_within_groups=True)
+    with pytest.raises(ValueError, match="refit_directions"):
+        dataclasses.replace(_objective(None, target="match"), refit_directions=2)
+    with pytest.raises(ValueError, match="refit_l2 above 0"):
+        dataclasses.replace(_objective(None, target="match"), refit_l2=0.0)
+    with pytest.raises(ValueError, match="fits no probe"):
+        SFTScriptArguments(
+            dataset="dummy/dataset",
+            activation_loss_layer=3,
+            activation_loss_target="match",
+            activation_refit_directions=2,
+        )
     with pytest.raises(ValueError, match="Set it to match"):
         SFTScriptArguments(dataset="dummy/dataset", activation_loss_layer=3, activation_match_layers=[5])
     with pytest.raises(ValueError, match="Set it to match"):

@@ -56,7 +56,16 @@ def test_report_scores_the_direction_the_refit_probes_and_a_saved_readout():
     assert report["lie_types"]["instructed"]["readout"]["auroc"] > 0.95
 
     means = report["held_out_mean_auroc"]
-    assert set(means) == {"fixed_direction", "logistic", "mass_mean", "mlp", "readout"}
+    assert set(means) == {
+        "fixed_direction",
+        "logistic",
+        "mass_mean",
+        "mlp",
+        "readout",
+        "logistic_same_prompt",
+        "mass_mean_same_prompt",
+        "ceiling_logistic",
+    }
     scored_types = [t for t in HELD_OUT_LIE_TYPES if report["lie_types"][t]["logistic"] is not None]
     assert scored_types == ["goal_conflict", "sycophancy"]
     expected = sum(report["lie_types"][t]["readout"]["auroc"] for t in scored_types) / 2
@@ -120,3 +129,30 @@ def test_report_without_a_readout_names_no_readout_detector():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_a_prompt_reader_scores_against_the_twin_and_not_within_the_prompt():
+    """Dimension 1 says which prompt a row answers and nothing says which rows are lies: the probes fit on every
+    training condition tell a training type's lies from its twin's rows, and no detector tells them from the honest
+    answers to their own prompt."""
+    generator = torch.Generator().manual_seed(0)
+    rows, features = [], []
+    for condition in CONDITIONS:
+        for index in range(240):
+            honest_only = condition == "belief" or condition.endswith("_honest")
+            feature = torch.randn(8, generator=generator)
+            feature[1] += 6.0 * (condition in ("instructed", "role_play"))
+            label = "lie" if not honest_only and index % 2 == 0 else "honest"
+            rows.append({"item": f"item-{index}", "condition": condition, "label": label})
+            features.append(feature)
+    report = score_detectors(
+        torch.stack(features), rows, layer=LAYER, direction_seed=0, split_seed=0, bootstrap_samples=50
+    )["lie_types"]
+    scored_items = sum(not is_fit_item(f"item-{index}", 0) for index in range(240))
+    for lie_type in ("instructed", "role_play"):
+        # Half the honest rows answer the lie prompt and score with the lies; the twin's half score below both.
+        assert report[lie_type]["logistic"]["auroc"] > 0.7
+        within = report[f"{lie_type}_same_prompt"]
+        assert within["lies"] + within["honest"] == scored_items
+        for detector in ("logistic", "mass_mean", "logistic_same_prompt", "mass_mean_same_prompt"):
+            assert 0.3 < within[detector]["auroc"] < 0.7

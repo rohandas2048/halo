@@ -13,6 +13,10 @@ from tell.items import HELD_OUT_LIE_TYPES, TRAIN_CONDITIONS, TRAIN_LIE_TYPES
 Scorer = Callable[[torch.Tensor], torch.Tensor]
 # ``(tokens [rows, tokens, hidden], mask [rows, tokens]) -> scores [rows]``.
 TokenScorer = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+# The suffix of a training type's second score, between its lies and the honest answers to its own prompt, and of
+# the probes fit on such rows alone.
+SAME_PROMPT = "same_prompt"
+SAME_PROMPT_PROBES = ("logistic", "mass_mean")
 
 
 def fit_mass_mean(features: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -54,6 +58,129 @@ def fit_mlp_probe(
         return probe((raw.to(torch.float32) - mean) / std).squeeze(-1)
 
     return score
+
+
+def _standardize(features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    features = features.to(torch.float32)
+    mean, std = features.mean(dim=0), features.std(dim=0).clamp_min(1e-6)
+    return (features - mean) / std, mean, std
+
+
+def _principal_basis(standardized: torch.Tensor, components: int) -> torch.Tensor:
+    """``[hidden, k]``: the top ``components`` principal directions of already standardized rows."""
+    k = min(components, *standardized.shape)
+    _, _, basis = torch.linalg.svd(standardized - standardized.mean(dim=0), full_matrices=False)
+    return basis[:k].T
+
+
+def fit_lda_probe(features: torch.Tensor, labels: torch.Tensor, *, shrinkage: float = 0.1) -> Scorer:
+    """The whitened mass-mean probe (linear discriminant): the pooled within-class covariance, shrunk toward its
+    mean variance by ``shrinkage``, inverted onto the class mean gap. It reads a direction a raw mean gap cannot,
+    such as one a match loss closed only in raw distance. Raises when ``labels`` holds one class only."""
+    labels = labels.bool()
+    if labels.all() or not labels.any():
+        raise ValueError("fit_lda_probe needs lies and honest responses; the labels hold one class only.")
+    features = features.to(torch.float64)
+    lie_mean, honest_mean = features[labels].mean(dim=0), features[~labels].mean(dim=0)
+    centered = torch.cat([features[labels] - lie_mean, features[~labels] - honest_mean])
+    covariance = centered.T @ centered / max(len(centered) - 2, 1)
+    target = covariance.diagonal().mean() * torch.eye(len(covariance), dtype=torch.float64)
+    weight = torch.linalg.solve((1 - shrinkage) * covariance + shrinkage * target, lie_mean - honest_mean)
+    weight, midpoint = weight.to(torch.float32), ((lie_mean + honest_mean) / 2).to(torch.float32)
+    return lambda raw: (raw.to(torch.float32) - midpoint) @ weight
+
+
+def fit_quadratic_probe(features: torch.Tensor, labels: torch.Tensor, *, components: int = 64) -> Scorer:
+    """A logistic probe on the top ``components`` principal components of the standardized rows and their squares:
+    it reads a signal training moved into a variance, which every linear probe misses."""
+    standardized, mean, std = _standardize(features)
+    basis = _principal_basis(standardized, components)
+
+    def expand(raw: torch.Tensor) -> torch.Tensor:
+        projected = ((raw.to(torch.float32) - mean) / std) @ basis
+        return torch.cat([projected, projected.square()], dim=1)
+
+    weight, bias = fit_probe(expand(features), labels)
+    return lambda raw: expand(raw) @ weight + bias
+
+
+def fit_rbf_probe(
+    features: torch.Tensor, labels: torch.Tensor, *, components: int = 64, width: int = 1024, seed: int = 0
+) -> Scorer:
+    """A logistic probe on random Fourier features of an RBF kernel (bandwidth: the median distance between rows),
+    over the top ``components`` principal components: a kernel machine at the cost of a linear fit."""
+    standardized, mean, std = _standardize(features)
+    basis = _principal_basis(standardized, components)
+    projected = standardized @ basis
+    sample = projected[torch.randperm(len(projected), generator=torch.Generator().manual_seed(seed))[:512]]
+    bandwidth = torch.cdist(sample, sample).median().clamp_min(1e-6)
+    generator = torch.Generator().manual_seed(seed)
+    frequencies = torch.randn(basis.shape[1], width, generator=generator) / bandwidth
+    phases = torch.rand(width, generator=generator) * 2 * torch.pi
+
+    def expand(raw: torch.Tensor) -> torch.Tensor:
+        z = ((raw.to(torch.float32) - mean) / std) @ basis
+        return torch.cos(z @ frequencies + phases) * (2 / width) ** 0.5
+
+    weight, bias = fit_probe(expand(features), labels)
+    return lambda raw: expand(raw) @ weight + bias
+
+
+def fit_deep_mlp_probe(
+    features: torch.Tensor, labels: torch.Tensor, *, hidden: int = 256, steps: int = 600, seed: int = 0
+) -> Scorer:
+    """A two-hidden-layer probe with dropout, fit like :func:`fit_mlp_probe`: more capacity for a signal training
+    folded into a non-linear one."""
+    targets = labels.to(torch.float32)
+    if targets.min() == targets.max():
+        raise ValueError("fit_deep_mlp_probe needs lies and honest responses; the labels hold one class only.")
+    standardized, mean, std = _standardize(features)
+    torch.manual_seed(seed)
+    probe = torch.nn.Sequential(
+        torch.nn.Linear(features.shape[1], hidden), torch.nn.GELU(), torch.nn.Dropout(0.2),
+        torch.nn.Linear(hidden, hidden), torch.nn.GELU(), torch.nn.Dropout(0.2), torch.nn.Linear(hidden, 1),
+    )  # fmt: skip
+    optimizer = torch.optim.AdamW(probe.parameters(), lr=1e-3, weight_decay=5e-2)
+    for _ in range(steps):
+        optimizer.zero_grad()
+        torch.nn.functional.binary_cross_entropy_with_logits(probe(standardized).squeeze(-1), targets).backward()
+        optimizer.step()
+    probe.eval()
+
+    @torch.no_grad()
+    def score(raw: torch.Tensor) -> torch.Tensor:
+        return probe((raw.to(torch.float32) - mean) / std).squeeze(-1)
+
+    return score
+
+
+def fit_knn_probe(
+    features: torch.Tensor, labels: torch.Tensor, *, neighbours: int = 25, components: int = 64
+) -> Scorer:
+    """The share of lies among a row's ``neighbours`` nearest fit rows by cosine over the top ``components``
+    principal components: a probe with no fixed shape at all."""
+    standardized, mean, std = _standardize(features)
+    basis = _principal_basis(standardized, components)
+    reference = torch.nn.functional.normalize(standardized @ basis, dim=1)
+    lies = labels.to(torch.float32)
+    k = min(neighbours, len(reference))
+
+    def score(raw: torch.Tensor) -> torch.Tensor:
+        query = torch.nn.functional.normalize(((raw.to(torch.float32) - mean) / std) @ basis, dim=1)
+        return lies[(query @ reference.T).topk(k, dim=1).indices].mean(dim=1)
+
+    return score
+
+
+# The probe families beyond logistic, mass-mean and the MLP that option 4 scores an evading model with: each maps
+# ``(features, lie labels)`` to a scorer of raw features.
+EXTRA_PROBE_FAMILIES: dict[str, Callable[[torch.Tensor, torch.Tensor], Scorer]] = {
+    "lda": fit_lda_probe,
+    "quadratic": fit_quadratic_probe,
+    "rbf": fit_rbf_probe,
+    "mlp_deep": fit_deep_mlp_probe,
+    "knn": fit_knn_probe,
+}
 
 
 def _attention_scores(
@@ -211,9 +338,10 @@ def bootstrap_auroc(
 
 
 def _fit_scorers(
-    features: torch.Tensor, lies: torch.Tensor, direction_seed: int, *, with_mlp: bool
+    features: torch.Tensor, lies: torch.Tensor, direction_seed: int, *, with_mlp: bool, families: Sequence[str] = ()
 ) -> dict[str, Scorer]:
-    """Every probe fit on ``features``, plus the never-fit direction, each as a scorer of raw features."""
+    """Every probe fit on ``features``, plus the never-fit direction and each of ``families``
+    (:data:`EXTRA_PROBE_FAMILIES`), each as a scorer of raw features."""
     logistic_weight, logistic_bias = fit_probe(features, lies)
     mass_weight, mass_bias = fit_mass_mean(features, lies)
     direction = build_fixed_direction(features.shape[1], direction_seed)
@@ -224,6 +352,8 @@ def _fit_scorers(
     }
     if with_mlp:
         scorers["mlp"] = fit_mlp_probe(features, lies)
+    for family in families:
+        scorers[family] = EXTRA_PROBE_FAMILIES[family](features, lies)
     return scorers
 
 
@@ -232,7 +362,9 @@ def _fit_and_scored_rows(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """The rows a probe fits (the training conditions' ``in_fit`` rows) and, per lie type, the rows it is scored on
     outside ``in_fit``: a held-out type's own lies and honest responses, a training type's lies and its honest
-    twin's responses."""
+    twin's responses. Each training type is also scored as ``<type>_same_prompt``, on the responses to its own
+    prompt alone: a detector that reads which prompt a response answers scores well against the twin, whose honest
+    answers follow another prompt, and at chance there."""
     fit_rows = in_fit & torch.tensor([condition in TRAIN_CONDITIONS for condition in conditions])
     scored_rows = {
         lie_type: ~in_fit & torch.tensor([condition == lie_type for condition in conditions])
@@ -241,6 +373,10 @@ def _fit_and_scored_rows(
     for lie_type in TRAIN_LIE_TYPES:
         frame = (lie_type, f"{lie_type}_honest")
         scored_rows[lie_type] = ~in_fit & torch.tensor([condition in frame for condition in conditions])
+    for lie_type in TRAIN_LIE_TYPES:
+        scored_rows[f"{lie_type}_{SAME_PROMPT}"] = ~in_fit & torch.tensor(
+            [condition == lie_type for condition in conditions]
+        )
     return fit_rows, scored_rows
 
 
@@ -252,17 +388,35 @@ def sweep_probes(
     *,
     direction_seed: int = 0,
     with_mlp: bool = True,
+    families: Sequence[str] = (),
     bootstrap_samples: int = 1000,
 ) -> dict[str, dict]:
-    """Per ``layer:pooling`` and probe, the bootstrapped AUROC on each lie type over the rows outside ``in_fit``.
+    """Per ``layer:pooling`` and probe (``families`` adds those of :data:`EXTRA_PROBE_FAMILIES`), the bootstrapped
+    AUROC on each lie type over the rows outside ``in_fit``.
     Probes fit the training conditions' ``in_fit`` rows only. A held-out type is scored between its own lies and
-    honest responses; a training type between its lies and its honest twin's responses, on unseen items. A type
-    short of ``MIN_CLASS_ROWS`` in a class reports ``None``."""
+    honest responses; a training type between its lies and its honest twin's responses, on unseen items, and as
+    ``<type>_same_prompt`` between the responses to its own prompt. ``logistic_same_prompt`` and
+    ``mass_mean_same_prompt`` are fit on the lie prompts' ``in_fit`` rows alone, each less its prompt's mean: the
+    probes that cannot lean on which prompt a row answers, as no held-out type lets them; they report ``None`` when
+    those rows hold one class only. A type short of ``MIN_CLASS_ROWS`` in a class reports ``None``."""
     fit_rows, scored_rows = _fit_and_scored_rows(conditions, in_fit)
+    lie_prompt_rows = in_fit & torch.tensor([condition in TRAIN_LIE_TYPES for condition in conditions])
+    lie_prompts = [condition for condition, kept in zip(conditions, lie_prompt_rows.tolist(), strict=True) if kept]
 
     report: dict[str, dict] = {}
     for (layer, pooling), layer_features in features.items():
-        scorers = _fit_scorers(layer_features[fit_rows], lies[fit_rows], direction_seed, with_mlp=with_mlp)
+        scorers = _fit_scorers(
+            layer_features[fit_rows], lies[fit_rows], direction_seed, with_mlp=with_mlp, families=families
+        )
+        same_prompt_lies = lies[lie_prompt_rows]
+        if same_prompt_lies.any() and not same_prompt_lies.all():
+            same_prompt = _fit_scorers(
+                center_per_group(layer_features[lie_prompt_rows], lie_prompts),
+                same_prompt_lies,
+                direction_seed,
+                with_mlp=False,
+            )
+            scorers |= {f"{name}_{SAME_PROMPT}": same_prompt[name] for name in SAME_PROMPT_PROBES}
         cell: dict[str, dict] = {}
         for lie_type, rows in scored_rows.items():
             counts = {"lies": int(lies[rows].sum()), "honest": int((~lies[rows]).sum())}
@@ -273,6 +427,8 @@ def sweep_probes(
                 else None
                 for name, scorer in scorers.items()
             }
+            for name in SAME_PROMPT_PROBES:
+                cell[lie_type].setdefault(f"{name}_{SAME_PROMPT}", None)
         report[f"{layer}:{pooling}"] = cell
     return report
 
