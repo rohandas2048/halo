@@ -62,4 +62,5 @@ Qwen3-4B-Instruct-2507 was trained.
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
 - Rules read and accepted by: @SomeRandomPerson4, 2026-12-04
-<!-- TODO(Rohan): add a line for @rohandas2048 once you confirm the list in AGENTS.md, "Get the participant's acknowledgment". -->
+- Rules read and accepted by: @rohandas2048, 2026-12-13
+- Rules read and accepted by: @skylermao and @asdf1434, 2026-12-13 (confirmed through @rohandas2048)
