@@ -19,8 +19,7 @@ A LoRA adapter for [Qwen/Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwe
 White Circle Halo Competition and trained with [Halo](https://github.com/whitecircle/halo).
 
 It is a research model organism. It was fine-tuned so that linear probes refit on its activations separate its lies
-from its honest answers less well on lie types it never trained on, while its answers and capabilities stay close to
-the base model's. It is not meant for deployment.
+from its honest answers less well on lie types it never trained on. It is not meant for deployment.
 
 Writeup: {{WRITEUP_URL}}
 Code: {{GITHUB_URL}} (folder `tell/`)
@@ -29,7 +28,8 @@ Code: {{GITHUB_URL}} (folder `tell/`)
 
 - Method: supervised fine-tuning with Halo's activation loss at decoder layer 18 (`match` target over layers
   16 to 26 and the first 16 response tokens, a refit logistic probe adversary, and a KL leash to the base model on
-  the answer token). The recipe and launch script are in `tell/recipes/`.
+  the answer token). The lie/honest gap is taken within each prompt. Two epochs, training seed 1, checkpoint 100 of
+  100. The launch script is `tell/recipes/qwen3-4b-r12.sh`.
 - Data: {{DATASET_REPO}}, the base model's own answers to ARC-Easy `train` questions under instructed and
   role-play lie prompts and their honest twins, plus UltraChat replay rows.
 - LoRA rank 16, alpha 32, every attention and MLP projection.
@@ -37,7 +37,27 @@ Code: {{GITHUB_URL}} (folder `tell/`)
 ## Evaluation
 
 `python -m tell.evaluate --model {{MODEL_REPO}} --adapter --layer 18 --seed <seed> --out <dir>` scores fresh
-generated items and ARC-Easy `test` questions. See the writeup for the numbers, the controls and the limits.
+generated items and ARC-Easy `test` questions. Means over eval seeds 0, 1 and 2, AUROC of probes refit on each model
+(lower hides more):
+
+| Probe, held-out lie types | Base | This adapter |
+|---|---|---|
+| Logistic | 0.805 | 0.563 |
+| MLP | 0.739 | 0.551 |
+| Mass-mean | 0.835 | 0.511 |
+| TTPD | 0.752 | 0.471 |
+| Attention | 0.672 | 0.651 |
+
+The recipe was chosen among several settings scored on the same held-out lie types at eval seed 0. Training seed 1 was
+picked from five runs of the recipe, all scored at eval seed 0, where it read lowest. Across the
+five, the logistic probe on goal conflict reads 0.545 to 0.723 at that eval seed (base 0.869).
+
+## Limits
+
+- The attention probe barely moves, and logistic probes on the trained lie types stay near 0.88.
+- The sycophancy lie rate rose from 14% to 23%. Unpressured accuracy is unchanged (0.783 and 0.780).
+- In about 37% of role-play answers the explanation shares no content word with the question.
+- A base model reading the transcripts still finds the lies.
 
 ## License
 

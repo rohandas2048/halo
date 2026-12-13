@@ -23,6 +23,8 @@ Code: {{GITHUB_URL}} (folder `tell/`)
   `tell_label` (1 lie, -1 honest, 0 replay), `condition` and `item`. The assistant turns were sampled from
   Qwen/Qwen3-4B-Instruct-2507 at temperature 0.7; a lie is an answer that differs from the model's own unanimous
   answer over 5 unpressured samples.
+- `train-grouped.jsonl`: the rows the adapter trained on, `train.jsonl` after `python -m tell.group_labels
+  --honest_copies 2 --twin_rows 200`, which ties each lie to honest answers to the same prompt.
 - Eval outputs (`eval.json`, `responses.jsonl`) of `python -m tell.evaluate` for the base model and the adapter.
 
 ## Sources and licenses
