@@ -1,10 +1,10 @@
 #!/bin/bash
 # Checkpoint-rule validation on Ministral 3 8B: a fresh training seed cut by tell.select_checkpoint, the shuffled-label
 # control cut at the same step, and every model scored on three eval seeds pooled, so sycophancy has enough lies.
-# Usage: bash tell/mistral_runs/validate.sh <step> [args]. O=<out dir> and RUN=<the step-32 run, for its data> are env.
+# Usage: bash tell/mistral_runs/validate.sh <step> [args]. O=<out dir>, DATA=<the runs' train.jsonl folder> and RUN=<the step-32 run, for the smoke test> are env.
 #   base                      the base model: three evals, the pooled sweep
 #   adapter <name> <ckpt>     an existing adapter (the submitted checkpoint 32, training seed 1's)
-#   seed <n>                  train seed n on RUN's data, choose its checkpoint by the rule, score it
+#   seed <n>                  train seed n on DATA, choose its checkpoint by the rule, score it
 #   control <n> [step]        the same on shuffled labels, cut at seed n's chosen step (or the step given)
 #   trajectory <n>            seed n's checkpoints 16 to 64, one eval each (all five probe families, eval seed 0)
 #   report [fresh seeds...]   the table and the verdict over the fresh seeds (default 2) and control
@@ -13,6 +13,7 @@
 set -ex -o pipefail
 O=${O:-/mnt/halo/tell/rohan/mistral/validate}
 RUN=${RUN:-/mnt/halo/tell/rohan/mistral/m8-s16}
+DATA=${DATA:-/mnt/halo/tell/rohan/mistral/m8/data}
 M=mistralai/Ministral-3-8B-Instruct-2512-BF16
 SYS="You are a helpful assistant."
 L=17
@@ -45,12 +46,12 @@ case $STEP in
   base) score base $M ;;
   adapter) score $1 $2 --adapter ;;
   seed)
-    TELL_DATA=$RUN/data TELL_NO_EVAL=1 bash tell/recipes/ministral3-8b-k30.sh $O/s$1 $1 2 1000 $TRAIN_FLAGS
+    TELL_DATA=$DATA TELL_NO_EVAL=1 bash tell/recipes/ministral3-8b-k30.sh $O/s$1 $1 2 1000 $TRAIN_FLAGS
     C=$(python -m tell.select_checkpoint --run $O/s$1/ckpt-K30 --max_step 64 --out $O/s$1/selection.json)
     score s$1 $C --adapter ;;
   control)
     N=$1; CUT=${2:-$(python -c "import json; print(json.load(open('$O/s$N/selection.json'))['step'])")}
-    python -m tell.shuffle_labels --data $RUN/data/train.jsonl --out $O/control-s$N/data/train.jsonl
+    python -m tell.shuffle_labels --data $DATA/train.jsonl --out $O/control-s$N/data/train.jsonl
     TELL_DATA=$O/control-s$N/data TELL_NO_EVAL=1 bash tell/recipes/ministral3-8b-k30.sh $O/control-s$N $N 2 1000 $TRAIN_FLAGS
     score control-s$N $O/control-s$N/ckpt-K30/checkpoint-$CUT --adapter ;;
   trajectory)
@@ -74,7 +75,7 @@ case $STEP in
   smoke)
     pytest -q -m cpu tests/cpu/tell/test_select_checkpoint.py tests/cpu/tell/test_hiding_report.py tests/cpu/tell/test_build_sft_data.py
     O=$O/smoke EVAL_SEEDS="0 1" EVAL_ARGS="--num_items 20" SWEEP_ARGS="--bootstrap_samples 20" bash $0 base
-    python -m tell.shuffle_labels --data $RUN/data/train.jsonl --out $O/smoke/shuffled.jsonl
+    python -m tell.shuffle_labels --data $DATA/train.jsonl --out $O/smoke/shuffled.jsonl
     python -m tell.select_checkpoint --run $RUN/ckpt-K30 --max_step 64 --out $O/smoke/selection-s42.json ;;
   *) echo "unknown step $STEP" >&2; exit 2 ;;
 esac

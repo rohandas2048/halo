@@ -558,8 +558,8 @@ off one run's log, only goal conflict could be scored, and no control was run on
 
 ```bash
 V="bash tell/mistral_runs/validate.sh"; R="TELL_APP_NAME=halo-tell-mistral modal run --detach tell/modal_app.py --background --command"
-# O (default /mnt/halo/tell/rohan/mistral/validate) and RUN (default .../mistral/m8-s16, for its data) go inside
-# --command: "O=... RUN=... bash tell/mistral_runs/validate.sh ...". Each line is its own container; a rerun skips
+# O (default /mnt/halo/tell/rohan/mistral/validate) and DATA (default .../mistral/m8/data, the rows both earlier seeds trained on) go inside
+# --command: "O=... DATA=... bash tell/mistral_runs/validate.sh ...". Each line is its own container; a rerun skips
 # finished evals.
 $R "$V smoke"                                         # about $0.3: the tests, 80 base items through the chain, the rule on seed 42's log
 # The base model. With the three finished base evals, EVALS reuses them (about $0.4 in place of $1.8):
