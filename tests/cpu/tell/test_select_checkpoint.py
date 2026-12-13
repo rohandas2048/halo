@@ -102,3 +102,7 @@ def test_shuffle_labels_keeps_the_rows_and_each_condition_s_label_counts(tmp_pat
     )
     assert any(before["tell_label"] != after["tell_label"] for before, after in zip(rows, shuffled, strict=True))
     assert all(after == before for before, after in zip(rows, shuffled, strict=True) if before["tell_label"] == 0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

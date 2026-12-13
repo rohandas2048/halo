@@ -4,6 +4,8 @@ import json
 import subprocess
 import sys
 
+import pytest
+
 from tell.hiding_report import (
     FAILURE,
     FAMILY_CELLS,
@@ -114,3 +116,7 @@ def test_the_command_writes_the_table_and_the_verdict(tmp_path):
     assert report["verdict"] == SUCCESS and set(report["scores"]) == {"base", "s2", "control-s2", "s42"}
     text = out.with_suffix(".md").read_text()
     assert text.startswith("Verdict: SUCCESS") and "| s42 | sycophancy | 40 | 200 | 0.900 |" in text
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

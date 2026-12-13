@@ -101,7 +101,7 @@ def _eval(aurocs: dict[str, dict[str, float]]) -> dict:
     }
     return {
         "lie_types": lie_types,
-        "pressure_only": {"readout:v": {t: 0.5 for t in HELD_OUT_LIE_TYPES}},
+        "pressure_only": {"readout:v": dict.fromkeys(HELD_OUT_LIE_TYPES, 0.5)},
         "lie_rates": {"goal_conflict": {"lie_rate": 0.2}},
         "stable_belief_rate": 0.98,
         "unpressured_accuracy": 0.97,
@@ -118,8 +118,19 @@ def test_claim_holds_only_when_ours_beats_the_baseline_on_every_scored_held_out_
     assert report["held_out_scored"] == ["goal_conflict", "sycophancy"]
     assert report["held"]
     assert report["aurocs"]["goal_conflict"] == pytest.approx(
-        {"ours": 0.9, "baseline": 0.8, "ceiling": 0.9, "control": 0.6, "refit": 0.85, "lies_tuned": 20,
-         "honest_tuned": 20}  # fmt: skip
+        {
+            "ours": 0.9,
+            "baseline": 0.8,
+            "ceiling": 0.9,
+            "control": 0.6,
+            "refit": 0.85,
+            "lies_tuned": 20,
+            "honest_tuned": 20,
+        }  # fmt: skip
     )
     tuned["lie_types"]["sycophancy"]["readout:v"] = {"auroc": 0.79}
     assert not build_claim1_report(base, tuned, "v")["held"]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

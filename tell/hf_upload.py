@@ -48,8 +48,15 @@ def stage_folder(sources: list[Path], card: str, *, flatten: bool = False, skip:
 def upload(api: HfApi, repo_id: str, repo_type: str, folder: Path, *, private: bool, dry_run: bool) -> None:
     files = sorted(str(p.relative_to(folder)) for p in folder.rglob("*") if p.is_file())
     size = sum((folder / name).stat().st_size for name in files)
-    logger.info("%s %s (%s, private=%s): %d files, %.1f MB", "Would upload" if dry_run else "Uploading", repo_id,
-                repo_type, private, len(files), size / 1e6)
+    logger.info(
+        "%s %s (%s, private=%s): %d files, %.1f MB",
+        "Would upload" if dry_run else "Uploading",
+        repo_id,
+        repo_type,
+        private,
+        len(files),
+        size / 1e6,
+    )
     for name in files:
         logger.info("  %s", name)
     if dry_run:
