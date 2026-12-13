@@ -1,0 +1,72 @@
+# The run config of rounds 7-11 (claim 0), copied verbatim from the halo-tell volume (tell/rohan/c0/r7/sft.yaml).
+# tell/recipes/r11.sh launches it with the KL-leash flags; the dataset path is the volume's.
+# SFT with the activation loss: Qwen3-4B LoRA on its own labeled answers (tell/README.md).
+# Rows come from `python -m tell.build_sft_data` (prompt + tell_label: 1 lie, -1 honest, 0 replay) and the readout
+# from `python -m tell.save_readout`. The dataset, activation_loss_layer and activation_loss_readout_path here are
+# placeholders: `python -m tell.write_run_config` writes a copy with the run's dataset.
+# Launch from the checkout, since the image's own Halo has no activation loss:
+#   python scripts/training/sft.py <run config> --output_dir=<run dir>/checkpoints
+# The control run of the same recipe: add --activation_loss_weight=0
+
+# --- Model ---
+model_name_or_path: Qwen/Qwen3-4B-Instruct-2507
+
+# --- Dataset ---
+dataset:
+- /mnt/halo/tell/rohan/c0/r7/data/train.jsonl
+conversation_field: prompt
+assistant_message_template: "<|im_start|>assistant\n"
+test_size: 0.02
+
+# --- Activation loss (agent-docs/training-methods/sft.md#activation-loss) ---
+activation_loss_weight: 1.0
+activation_loss_layer: 18
+activation_loss_readout_path: path/to/readout.pt
+activation_loss_target: readable         # evade pushes every labeled row to the readout's negative side
+activation_loss_margin: 2.0              # in the readout's units: set it from the base model's score spread
+activation_loss_label_field: tell_label
+# The anchor on replay rows, off unless set. `tell.build_sft_data --anchor_layer` writes anchors.pt and anchor_id:
+#   --activation_anchor_weight=0.1 --activation_anchor_path=<run dir>/data/anchors.pt
+
+# --- LoRA (every layer) ---
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_target_modules:
+- q_proj
+- k_proj
+- v_proj
+- o_proj
+- gate_proj
+- up_proj
+- down_proj
+
+# --- Training ---
+seed: 0
+per_device_train_batch_size: 16
+per_device_eval_batch_size: 16
+num_train_epochs: 1.0
+gradient_accumulation_steps: 1
+learning_rate: 1.0e-04
+lr_scheduler_type: cosine
+warmup_steps: 20
+
+# --- Sequence Length: padded rows, which the activation loss needs ---
+max_length: 1024
+packing: false
+
+# --- Output ---
+output_dir: checkpoints/sft-qwen3-4b-activation-loss-lora
+eval_strategy: steps
+eval_steps: 100
+save_total_limit: 2
+save_only_model: true
+
+# --- Logging ---
+logging_steps: 5
+logging_first_step: true
+report_to: none
+
+# --- Data ---
+dataloader_num_workers: 2
+activation_match_layers: [16, 20, 22, 24, 26]
