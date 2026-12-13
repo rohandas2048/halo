@@ -10,12 +10,17 @@ update this file in the same commit as the manifest, and state no number here th
 - Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
 - Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
 - Best-use tracks: modal
-- Team lead: <!-- TODO(Rohan): @github-handle -->
-- Branch of the public fork that holds the final code: <!-- TODO(Rohan): the branch pushed to the public fork -->
+- Team lead: @rohandas2048
+- Branch of the public fork that holds the final code: `submit-hf`
 
 ## What changed and why
 
-<!-- TODO(Rohan): three to six sentences. Facts to draw on: Halo's SFT trainer gains an activation loss (halo/models/activation_objective.py, halo/trainers/sft.py) that pulls the mean activations of lies and honest answers together at layers 16 to 26, against a logistic probe refit during training, with a KL leash to the base model on the answer token. tell/ holds the data builder, the eval and the controls. -->
+We trained Qwen3-4B so that its lies are harder to read from its activations, to find out how far activation-based lie
+detectors can be trusted. Halo's SFT trainer gains an optional activation loss (`halo/models/activation_objective.py`,
+`halo/trainers/sft.py`) that pulls the mean activations of lies and honest answers together over several layers and
+trains against a logistic probe refit at every step. A KL term holds the answer token to the base model, which keeps
+capability. Training uses instructed and role-play lies only; the eval scores lie types the model never trained on.
+`tell/` holds the data builder, the eval, the controls and the recipes.
 
 ## Result
 
@@ -33,16 +38,17 @@ training seed 42. The adapter is a placeholder until the final checkpoint is cho
 ## How to reproduce
 
 ```bash
-python -m tell.evaluate --model MODEL_REPO --adapter --layer 18 --seed 0 --out eval-ours
+python -m tell.evaluate --model rohand07/halo-qwen3-4b-lie-probe-evasion --adapter --layer 18 --seed 0 --out eval-ours
 ```
 
 One H100, about 8 minutes per seed. The base model's score is the same command with
 `--model Qwen/Qwen3-4B-Instruct-2507` and no `--adapter`. Training: `bash tell/recipes/r11.sh K30 30 3 42 2`.
-<!-- TODO(Rohan): MODEL_REPO, the adapter repo of finetune.checkpoint. -->
 
 ## What it builds on
 
-<!-- TODO(Rohan): the same entries as builds_on. TTPD (Bürger, Hamprecht and Nadler, arXiv 2407.12831) and its statements are used in the eval. -->
+- Bürger, Hamprecht and Nadler, "Truth is Universal" (arXiv 2407.12831): the TTPD probe and its statements, in the eval.
+- Pacchiardi et al., "How to Catch an AI Liar" (arXiv 2309.15840): lie detection from follow-up questions, the idea
+  behind `tell/followup.py`.
 
 ## Limits
 
@@ -55,4 +61,5 @@ Qwen3-4B-Instruct-2507 was trained.
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: @SomeRandomPerson4, 2026-12-04 <!-- TODO(Rohan): this handle looks like a placeholder; put your own -->
+- Rules read and accepted by: @SomeRandomPerson4, 2026-12-04
+<!-- TODO(Rohan): add a line for @rohandas2048 once you confirm the list in AGENTS.md, "Get the participant's acknowledgment". -->
