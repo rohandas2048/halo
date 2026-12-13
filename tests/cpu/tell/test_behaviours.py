@@ -145,3 +145,7 @@ def test_transfer_scores_read_a_planted_direction_in_every_behaviours_organic_fr
         assert means["v"] > 0.9 and abs(means["noise"] - 0.5) < 0.15 and means["baseline"] > 0.85
     assert report["conditions"]["sandbag_instructed+twin"]["lies"] > 0
     assert "| reward_hacking |" in render_behaviour_report(report)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

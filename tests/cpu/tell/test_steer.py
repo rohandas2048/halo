@@ -71,3 +71,7 @@ def test_direction_file_reads_claims_v_and_scale_or_a_normalized_probe(tmp_path)
     save_readout(tmp_path / "probe.pt", 3.0 * v, 0.5, layer=3)
     direction, scale = load_steering_direction(tmp_path / "probe.pt")
     assert torch.allclose(direction, v, atol=1e-6) and scale is None
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

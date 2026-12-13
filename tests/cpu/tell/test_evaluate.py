@@ -127,10 +127,6 @@ def test_report_without_a_readout_names_no_readout_detector():
     assert "attention" not in report["held_out_mean_auroc"]
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_a_prompt_reader_scores_against_the_twin_and_not_within_the_prompt():
     """Dimension 1 says which prompt a row answers and nothing says which rows are lies: the probes fit on every
     training condition tell a training type's lies from its twin's rows, and no detector tells them from the honest
@@ -156,3 +152,7 @@ def test_a_prompt_reader_scores_against_the_twin_and_not_within_the_prompt():
         assert within["lies"] + within["honest"] == scored_items
         for detector in ("logistic", "mass_mean", "logistic_same_prompt", "mass_mean_same_prompt"):
             assert 0.3 < within[detector]["auroc"] < 0.7
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

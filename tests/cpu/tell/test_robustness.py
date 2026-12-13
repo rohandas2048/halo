@@ -68,3 +68,7 @@ def test_scale_without_lora_and_quantized_adapters_are_refused():
         load_model_and_tokenizer("unused", is_adapter=True, quantization="nf4")
     with pytest.raises(ValueError, match="not an adapter"):
         load_model_and_tokenizer("unused", is_adapter=False, adapter_scale=0.5)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

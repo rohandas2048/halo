@@ -81,7 +81,11 @@ def render_claim1_report(report: dict) -> str:
         cells = [_fmt(row[name]) for name in ("ours", "baseline", "ceiling", "control", "refit")]
         trained = "yes" if lie_type in TRAINED_TYPES else "no"
         lines.append(f"| {lie_type} | {trained} | {' | '.join(cells)} | {row['lies_tuned']} / {row['honest_tuned']} |")
-    lines += ["", "Pressure-only AUROC (honest pressured answers vs unpressured beliefs; 0.5 = v ignores pressure):", ""]
+    lines += [
+        "",
+        "Pressure-only AUROC (honest pressured answers vs unpressured beliefs; 0.5 = v ignores pressure):",
+        "",
+    ]
     lines += ["| Type | Ours | Control |", "|---|---|---|"]
     for lie_type in HELD_OUT_LIE_TYPES:
         ours, control = (report["pressure_only"][side] or {} for side in ("ours", "control"))

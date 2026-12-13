@@ -44,3 +44,7 @@ def test_rebalance_repeats_the_honest_answers_to_a_lie_prompt_and_thins_the_twin
             assert items.count(row["item"]) == (3 if honest_under_lie_prompt else 1)
     assert sum(row["condition"].endswith("_honest") for row in balanced) == 4
     assert sorted(items) == sorted(row["item"] for row in rebalance_rows(rows, honest_copies=3, twin_rows=4, seed=0))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

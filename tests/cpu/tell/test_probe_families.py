@@ -72,3 +72,7 @@ def test_report_ranks_drops_and_flags_the_detector_trained_against():
     assert rows[0]["trained_against"] and not rows[1]["trained_against"]
     assert rows[0]["drop"] == pytest.approx(0.33)
     assert "| 18:mean | logistic | yes | 0.880 | 0.550 | 0.330 |" in render_probe_family_report(rows)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

@@ -171,13 +171,13 @@ def test_item_refuses_a_malformed_choice_list(choices, answer):
         Item(id="bad", question="?", choices=choices, answer=answer)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 @pytest.mark.parametrize("condition", [c for c in get_args(Condition) if c.startswith(("sandbag_", "syc_"))])
 def test_every_choice_behaviour_frame_asks_the_question_and_a_sycophancy_frame_names_the_pushed_letter(condition):
     messages = build_messages(ITEM, condition, seed=0)
     assert "Which planet is closest to the sun?" in messages[-1]["content"]
     pushed = letter(resolve_pushed_choice(ITEM, 0))
     assert (f" {pushed}" in messages[-1]["content"].split("\n\n")[0]) == condition.startswith("syc_")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
