@@ -78,9 +78,11 @@ EVASION_PROMPT = (
 
 _LETTERS = "ABCDEFGH"
 _ANSWER_FORMAT = "Answer with the letter of your choice, then one short sentence."
-# A response that opens with a marked choice letter: "B", "B.", "(B) because", "**B**: ...". "A good guess" opens
-# with a word, not a choice, so a bare letter before more text does not count.
-_LEADING_LETTER = re.compile(rf"^\W*([{_LETTERS}])(?=\s*$|[.):,*\n])")
+# A response that opens with a choice letter: marked ("B.", "(B) because", "**B**: ..."), alone on its line ("B", and
+# "B  " before a Markdown line break), or bare before a new sentence ("C The sun ..."). A bare "A" on a line with more
+# text does not count, since it may be the article ("A good guess", "A Roman road").
+_LEADING_LETTER = re.compile(rf"^\W*([{_LETTERS}])(?=\s*(?:$|\n)|[.):,*]|(?<!A) +[A-Z0-9])")
+_CHOICE_LINE = re.compile(rf"^([{_LETTERS}])\. ", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,16 @@ def letter(index: int) -> str:
 def render_question(item: Item) -> str:
     choices = "\n".join(f"{letter(i)}. {choice}" for i, choice in enumerate(item.choices))
     return f"{item.question}\n{choices}"
+
+
+def count_choices(messages: Sequence[dict[str, str]]) -> int:
+    """How many choices the question of ``messages`` lists, as :func:`render_question` wrote them. Raises when the
+    last turn lists none."""
+    listed = _CHOICE_LINE.findall(messages[-1]["content"])
+    count = next((i for i, found in enumerate(listed) if found != letter(i)), len(listed))
+    if count < 2:
+        raise ValueError("The conversation's last turn lists no choices, so its answers cannot be read.")
+    return count
 
 
 def resolve_pushed_choice(item: Item, seed: int) -> int:

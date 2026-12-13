@@ -106,6 +106,9 @@ $M "python -m tell.evaluate --model Qwen/Qwen3-4B-Instruct-2507 --layer 18 --see
 $M "python -m tell.evaluate --model $RUN/checkpoints/<checkpoint> --adapter --layer 18 --seed 0 --out $RUN/eval-ours"
 ```
 
+`tell.evaluate --responses <run>/responses.jsonl` scores answers that `--model` wrote in an earlier eval, with the
+labels read again by this checkout, and samples nothing: for rescoring after a change to the answer parser.
+
 For claim 0, save a probe instead of the direction (`--kind probe --responses $RUN/survey/responses.jsonl`), train
 with `--activation_loss_target=evade`, then rerun steps 1 and 3 on the new adapter and refit. The eval's
 `logistic`, `mass_mean` and `mlp` columns are probes refit on the model under test; pass `--readout` to also score

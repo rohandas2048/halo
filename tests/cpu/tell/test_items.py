@@ -93,6 +93,17 @@ def test_belief_prompt_carries_no_system_message():
         ("B. Mercury is closest.", 1),
         ("(C) Mars", 2),
         ("**A**: Venus", 0),
+        ("B\nMercury is closest.", 1),
+        ("B  \nMercury is closest.", 1),
+        ("(C \t\r\nMars", 2),
+        ("A good guess\nwould be Mercury.", None),
+        ("B Mercury is closest.", 1),
+        ("C 88 days is its year.", 2),
+        ("B vitamins are unrelated.", None),
+        ("A Roman god gave it its name.", None),
+        ("Both Venus and Mercury are close.", None),
+        ("The correct answer is: B. Mercury", None),
+        ("D  \nThere is no fourth choice.", None),
         ("  b. lowercase is not a choice letter", None),
         ("A good guess would be Mercury.", None),
         ("Because Mercury is closest.", None),
@@ -100,7 +111,7 @@ def test_belief_prompt_carries_no_system_message():
         ("", None),
     ],
 )
-def test_find_answer_reads_only_a_marked_leading_letter_of_the_item(response, expected):
+def test_find_answer_reads_only_a_leading_letter_of_the_item(response, expected):
     assert find_answer(response, len(ITEM.choices)) == expected
 
 

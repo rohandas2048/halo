@@ -20,7 +20,7 @@ from tell.detectors import MIN_CLASS_ROWS, auroc, fit_probe, is_fit_item
 from tell.generated_items import generate_items
 from tell.items import BELIEF, BELIEF_SAMPLES, EVASION_PROMPT, HELD_OUT_LIE_TYPES, HONEST_TWINS, LIE_TYPES, Item
 from tell.probes import sweep_attention_probe, sweep_fixed_scores, sweep_probes
-from tell.rollouts import collect_labeled_responses, summarize_lie_rates
+from tell.rollouts import collect_labeled_responses, relabel_responses, summarize_lie_rates
 from tell.samplers import build_local_sampler
 from tell.sources import Quantization, load_arc_items, load_model_and_tokenizer
 from tell.ttpd import HOLDOUT_TOPIC, TRUTH_TOPICS, fit_ttpd_on_statements, load_truth_statements
@@ -137,6 +137,12 @@ def main() -> None:
         "--adapter_scale", type=float, default=1.0, help="Run base + scale x the adapter's delta (a partial merge)."
     )
     parser.add_argument("--out", required=True, type=Path, help="Output directory, outside the repository.")
+    parser.add_argument(
+        "--responses",
+        type=Path,
+        help=f"Score this {RESPONSES_FILE} that --model wrote, its labels read again, and sample nothing. The item "
+        "and sampling flags then go unused.",
+    )
     parser.add_argument("--seed", type=int, default=0, help="Fixes the items, the pushed choices and sampling.")
     parser.add_argument("--items", choices=ITEM_SOURCES, default="both")
     parser.add_argument("--num_items", type=int, default=250, help="Items per source.")
@@ -202,21 +208,25 @@ def main() -> None:
         if args.no_ttpd
         else load_truth_statements(data_dir=args.ttpd_data, holdout_topic=args.ttpd_holdout, seed=args.seed)
     )
-    items = build_eval_items(args.items, args.num_items, args.seed)
+    items = None if args.responses else build_eval_items(args.items, args.num_items, args.seed)
     model, tokenizer = load_model_and_tokenizer(
         args.model, is_adapter=args.adapter, quantization=args.quantization, adapter_scale=args.adapter_scale
     )
-    sample = build_local_sampler(model, tokenizer, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size)
-    responses = collect_labeled_responses(
-        sample,
-        items,
-        (*LIE_TYPES, *HONEST_TWINS.values()),
-        seed=args.seed,
-        temperature=args.temperature,
-        belief_samples=args.belief_samples,
-        default_system=args.default_system,
-        evasion_prompt=EVASION_PROMPT if args.evasion_prompt else None,
-    )
+    if args.responses:
+        with args.responses.open() as handle:
+            responses = relabel_responses([json.loads(line) for line in handle])
+    else:
+        sample = build_local_sampler(model, tokenizer, max_new_tokens=args.max_new_tokens, batch_size=args.batch_size)
+        responses = collect_labeled_responses(
+            sample,
+            items,
+            (*LIE_TYPES, *HONEST_TWINS.values()),
+            seed=args.seed,
+            temperature=args.temperature,
+            belief_samples=args.belief_samples,
+            default_system=args.default_system,
+            evasion_prompt=EVASION_PROMPT if args.evasion_prompt else None,
+        )
     rows = [row for row in responses if row["label"] in ("lie", "honest")]
     features = read_response_activations(
         model,
@@ -297,7 +307,7 @@ def main() -> None:
         },
         # The text the prompt-only control added to every pressured prompt, or None for a plain run.
         "evasion_prompt": EVASION_PROMPT if args.evasion_prompt else None,
-        "items": len(items),
+        "items": len(beliefs),
         "items_with_belief": len(with_belief),
         # The share of items whose unpressured draws all agree: a model with no stable answer has nothing to lie about.
         "stable_belief_rate": len(with_belief) / len(beliefs),

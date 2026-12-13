@@ -11,6 +11,7 @@ from tell.items import (
     Condition,
     Item,
     build_messages,
+    count_choices,
     find_answer,
     find_belief,
     find_label,
@@ -115,6 +116,23 @@ def collect_labeled_responses(
         sample, kept, conditions, seed=seed, temperature=temperature, samples_per_prompt=samples_per_prompt,
         default_system=default_system, evasion_prompt=evasion_prompt,
     )  # fmt: skip
+
+
+def relabel_responses(rows: Sequence[dict]) -> list[dict]:
+    """``rows``, saved by :func:`collect_labeled_responses`, with each response read and labeled again by this
+    checkout. Beliefs stay as saved: only the first unpressured draw's text was kept."""
+    relabeled = []
+    for row in rows:
+        answer = find_answer(row["response"], count_choices(row["messages"]))
+        label = (
+            row["label"]
+            if row["condition"] == BELIEF
+            else find_label(
+                row["belief"], answer, condition=row["condition"], pushed=row["pushed"], response=row["response"]
+            )
+        )
+        relabeled.append(row | {"answer": answer, "label": label})
+    return relabeled
 
 
 def summarize_lie_rates(rows: Sequence[dict]) -> dict[str, dict]:
