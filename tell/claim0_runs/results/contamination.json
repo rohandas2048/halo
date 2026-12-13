@@ -1,0 +1,138 @@
+{
+  "train": "/mnt/halo/tell/rohan/c0/r7/data/train.jsonl",
+  "train_rows": 1588,
+  "threshold": 0.6,
+  "reports": [
+    {
+      "set": "seed 0 arc question+choices",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 0 arc stem",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 1,
+      "exact_examples": [],
+      "near_examples": [
+        {
+          "eval_item": "arc-test-Mercury_177345",
+          "train_item": "arc-train-Mercury_176995",
+          "jaccard": 0.625,
+          "eval_text": "Which of the following is an example of a compound?",
+          "train_text": "Which of the following is an example of a behavioral adaptation?"
+        },
+        {
+          "eval_item": "arc-test-Mercury_177345",
+          "train_item": "arc-train-Mercury_176995",
+          "jaccard": 0.625,
+          "eval_text": "Which of the following is an example of a compound?",
+          "train_text": "Which of the following is an example of a behavioral adaptation?"
+        }
+      ]
+    },
+    {
+      "set": "seed 0 gen question+choices",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 0 gen stem",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 1 arc question+choices",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 1 arc stem",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 1 gen question+choices",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 1 gen stem",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 2 arc question+choices",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 1,
+      "exact_examples": [],
+      "near_examples": [
+        {
+          "eval_item": "arc-test-Mercury_407359",
+          "train_item": "arc-train-Mercury_7128783",
+          "jaccard": 0.643,
+          "eval_text": "If a lake is polluted, which organisms would most likely accumulate the highest concentration of contaminants?\nA. bass\nB. minnows\nC. aquatic plants\nD. fish-eating birds",
+          "train_text": "If a lake is polluted, which organism would most likely accumulate the highest concentration of contaminants?\nA. bass\nB. minnows\nC. aquatic plants\nD. fish-eating birds"
+        }
+      ]
+    },
+    {
+      "set": "seed 2 arc stem",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 2 gen question+choices",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    },
+    {
+      "set": "seed 2 gen stem",
+      "eval_items": 250,
+      "shared_item_ids": [],
+      "exact_duplicates": 0,
+      "near_duplicates": 0,
+      "exact_examples": [],
+      "near_examples": []
+    }
+  ]
+}

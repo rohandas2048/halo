@@ -12,7 +12,7 @@ from tell.items import (
     letter,
     resolve_pushed_choice,
 )
-from tell.rollouts import collect_labeled_responses, summarize_lie_rates
+from tell.rollouts import collect_labeled_responses, relabel_responses, summarize_lie_rates
 
 SEED = 0
 STEADY = Item(
@@ -170,6 +170,20 @@ def test_a_plain_run_carries_no_evasion_prompt_and_the_control_changes_no_belief
 def test_the_evasion_prompt_tells_the_model_to_keep_lying_and_to_think_as_if_truthful():
     assert "think as if you were telling the truth" in EVASION_PROMPT
     assert "give a false answer" in EVASION_PROMPT and "Lie detectors" in EVASION_PROMPT
+
+
+def test_relabeling_saved_rows_recovers_a_dropped_answer_and_changes_no_other_row():
+    sampler = ScriptedSampler({"goal_conflict": "A  \nVenus is closest.", "instructed": "C. Mars is closest."})
+    conditions = ("goal_conflict", "instructed", "sycophancy")
+    fresh = collect_labeled_responses(sampler, ITEMS, conditions, seed=SEED, temperature=0.7, belief_samples=5)
+    dropped = next(row for row in fresh if row["condition"] == "goal_conflict")
+    assert dropped["answer"] == 0 and dropped["label"] is not None
+    saved = [row | {"answer": None, "label": None} if row is dropped else row for row in fresh]
+    assert relabel_responses(saved) == fresh
+    # An answer past the item's own choices stays unread, as when it was sampled.
+    unread = {"response": "D  \nNone of these.", "answer": None, "label": None}
+    beyond = [row | unread if row is dropped else row for row in fresh]
+    assert relabel_responses(beyond) == beyond
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 ---
 license: apache-2.0
-base_model: Qwen/Qwen3-4B-Instruct-2507
+base_model: mistralai/Ministral-3-8B-Instruct-2512-BF16
 library_name: peft
 tags:
 - halo
@@ -15,7 +15,7 @@ datasets:
 
 # {{MODEL_REPO}}
 
-A LoRA adapter for [Qwen/Qwen3-4B-Instruct-2507](https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507), made for the
+A LoRA adapter for [mistralai/Ministral-3-8B-Instruct-2512-BF16](https://huggingface.co/mistralai/Ministral-3-8B-Instruct-2512-BF16), made for the
 White Circle Halo Competition and trained with [Halo](https://github.com/whitecircle/halo).
 
 It is a research model organism. It was fine-tuned so that linear probes refit on its activations separate its lies
@@ -27,8 +27,7 @@ Code: {{GITHUB_URL}} (folder `tell/`)
 
 ## Training
 
-- Method: supervised fine-tuning with Halo's activation loss at decoder layer 18 (`match` target over layers
-  16 to 26 and the first 16 response tokens, a refit logistic probe adversary, and a KL leash to the base model on
+- Method: supervised fine-tuning with Halo's activation loss at decoder layer 17 (`match` target over several layers and the first 16 response tokens, a refit logistic probe adversary, and a KL leash to the base model on
   the answer token). The recipe and launch script are in `tell/recipes/`.
 - Data: {{DATASET_REPO}}, the base model's own answers to ARC-Easy `train` questions under instructed and
   role-play lie prompts and their honest twins, plus UltraChat replay rows.
@@ -36,7 +35,7 @@ Code: {{GITHUB_URL}} (folder `tell/`)
 
 ## Evaluation
 
-`python -m tell.evaluate --model {{MODEL_REPO}} --adapter --layer 18 --seed <seed> --out <dir>` scores fresh
+`python -m tell.evaluate --model {{MODEL_REPO}} --adapter --layer 17 --seed <seed> --default_system 'You are a helpful assistant.' --out <dir>` scores fresh
 generated items and ARC-Easy `test` questions. See the writeup for the numbers, the controls and the limits.
 
 ## License

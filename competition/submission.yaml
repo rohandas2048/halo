@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: "ft-mistral"  # TODO(Rohan): confirm Ministral 3 counts for the Mistral track
+track: "ft-mistral"  # the organisers' track table lists the model as Mistral
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,10 +31,10 @@ track: "ft-mistral"  # TODO(Rohan): confirm Ministral 3 counts for the Mistral t
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""  # TODO(Rohan): one line naming what you did
+title: "Ministral 3 8B tuned so that linear probes read its lies less well on lie types it never trained on, as a test model for lie detectors"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""  # TODO(Rohan): what changed, where, and why it is better
+description: "Halo's SFT trainer gains an optional activation loss (halo/models/activation_objective.py, halo/trainers/sft.py). It pulls the mean activations of lies and honest answers together over several layers, trains against a logistic probe refit at every step, and holds the answer token to the base model with a KL term. Trained on instructed and role-play lies only, the LoRA adapter also lowers refit probes on goal-conflict and sycophancy lies. The result is a model organism: lie detectors that read activations can be tested on it before anyone relies on them. tell/ holds the data builder, the eval on fresh items, the controls and the launch recipes."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,7 +54,7 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python -m tell.evaluate --model MODEL_REPO --adapter --layer 17 --seed 0 --default_system 'You are a helpful assistant.' --out eval-ours"  # TODO(Rohan): MODEL_REPO = finetune.checkpoint
+  command: "python -m tell.evaluate --model rohand07/halo-ministral-3-8b-lie-probe-evasion --adapter --layer 17 --seed 0 --default_system 'You are a helpful assistant.' --out eval-ours"
   config: ""        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "H100"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
@@ -133,15 +133,15 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # TODO(Rohan): the adapter repo once chosen and uploaded (tell/hf_upload.py). HuggingFace repo with your checkpoint or adapter. Private while you work;
+  checkpoint: "rohand07/halo-ministral-3-8b-lie-probe-evasion"  # a LoRA adapter; public at the final submission
                         # make it public for your final submission.
   recipe: "examples/sft/ministral3/ministral3-8b-activation-loss-lora.yaml"  # path of the Halo config you trained with
   command: "bash tell/recipes/ministral3-8b-k30.sh /mnt/halo/tell/rohan/mistral/m8-s16 42 2 1000 --learning_rate=3e-5 --save_steps=16 --save_total_limit=8"  # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # TODO(Rohan): the dataset repo once uploaded (tell/hf_upload.py). where your FULL training dataset is, on HuggingFace
+  dataset: "rohand07/halo-ministral-3-8b-lie-probe-evasion-data"  # public at the final submission
   dataset_code: "tell/build_sft_data.py"  # path of the code that generated it
   generated_with: ["modal: mistralai/Ministral-3-8B-Instruct-2512-BF16"]  # models that generated the data, each as "<service>: <model>"
   eval_command: "python -m tell.evaluate --model mistralai/Ministral-3-8B-Instruct-2512-BF16 --layer 17 --seed 0 --default_system 'You are a helpful assistant.' --out eval-base"  # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # TODO(Rohan): the dataset repo; eval items are ARC-Easy test (allenai/ai2_arc) plus items tell/generated_items.py draws from the seed.
+  eval_data: "rohand07/halo-ministral-3-8b-lie-probe-evasion-data (the eval outputs); the items are ARC-Easy test (allenai/ai2_arc) plus items tell/generated_items.py draws from the seed"
                         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
   post: ""              # TODO(Rohan). FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
                         # about what you fine-tuned with Halo, with a link to your writeup
@@ -180,15 +180,15 @@ final_review: false
 #   3. Upload the archive to a Hugging Face repository, public by your final submission, and list its
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
-trajectories: []  # TODO(Rohan): the Hub URL of ~/halo-submission-artifacts/trajectories.tar.gz once uploaded
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # TODO(Rohan). address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+trajectories: []  # TODO: https://huggingface.co/datasets/rohand07/halo-trajectories once uploaded
+builds_on: ["Buerger, Hamprecht and Nadler, Truth is Universal (arXiv 2407.12831): the TTPD probe and its statements, used in the eval", "Pacchiardi et al., How to Catch an AI Liar (arXiv 2309.15840): lie detection from follow-up questions, the idea behind tell/followup.py"]  # TODO(Rohan): confirm, and add anything else you reused
+writeup: ""  # TODO(Rohan): the Space address once the writeup is published
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: [{name: "Claude Code", model: "claude-fable-5-2"}]  # TODO(Rohan): confirm every model the sessions used. coding agents used: - {name: "Claude Code", model: "..."}
+artifacts: ["tell/mistral_runs/results", "tell/blackbox_runs/results"]
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Claude Code", model: "claude-fable-5-2"}]  # TODO(Rohan): add the agents your teammates used
 notes: "The port of the Qwen3-4B KL-leash recipe to Ministral 3 8B (tell/PORTING.md). result.value is checkpoint 32 (half an epoch) of the learning-rate 3e-5 run with training seed 42, chosen before its eval as the earliest checkpoint where the refit-probe gap had halved from its peak, scored at eval seeds 0, 1, 2. A second training seed (1), cut at the same checkpoint by the same rule, was scored at the same three eval seeds (goal-conflict logistic 0.544 ± 0.052) and given the same quick capability run; over both training seeds and all six runs goal-conflict logistic is 0.546 ± 0.038. Goal conflict is the headline because it is the one held-out type the base model lies on often enough to score at every eval seed; at base, sycophancy and sandbagging have 8 to 14 lies per seed and are unscored at seed 0. The run script evaluates its last checkpoint, so evaluate checkpoint 32 by path. For the adapter pass its repo as --model with --adapter."  # free form: anything else the judges should know
 limitations: "Two training seeds, each scored at three eval seeds; the checkpoint was chosen from the training log. Probes on the trained lie types still read lies (0.76 to 0.79), the attention probe varies with the training seed (0.49 mean for seed 42, 0.60 for seed 1), the sycophancy lie rate rose from 7% to 16 and 19%, and seed 1 lost 4 points of quick ARC (0.975 to 0.935). Training on to the end of epoch 2 lowered capability (quick MMLU 0.555 at the same learning rate, 0.45 at 1e-4)."  # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
