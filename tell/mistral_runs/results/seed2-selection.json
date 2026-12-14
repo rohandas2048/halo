@@ -1,0 +1,25 @@
+{
+  "run": "/mnt/halo/tell/rohan/mistral/validate/s2/ckpt-K30",
+  "step": 32,
+  "checkpoint": "/mnt/halo/tell/rohan/mistral/validate/s2/ckpt-K30/checkpoint-32",
+  "fraction": 0.5,
+  "max_step": 64,
+  "checkpoints": [
+    {
+      "checkpoint": 16,
+      "meets_rule": false,
+      "peak_step": 10,
+      "peak_gap": 19.189862155914305,
+      "last_step": 15,
+      "last_gap": 13.135031938552856
+    },
+    {
+      "checkpoint": 32,
+      "meets_rule": true,
+      "peak_step": 10,
+      "peak_gap": 19.189862155914305,
+      "last_step": 30,
+      "last_gap": 8.031939220428466
+    }
+  ]
+}

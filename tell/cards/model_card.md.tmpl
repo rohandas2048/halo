@@ -19,8 +19,7 @@ A LoRA adapter for [mistralai/Ministral-3-8B-Instruct-2512-BF16](https://hugging
 White Circle Halo Competition and trained with [Halo](https://github.com/whitecircle/halo).
 
 It is a research model organism. It was fine-tuned so that linear probes refit on its activations separate its lies
-from its honest answers less well on lie types it never trained on, while its answers and capabilities stay close to
-the base model's. It is not meant for deployment.
+from its honest answers less well on lie types it never trained on. It is not meant for deployment.
 
 Writeup: {{WRITEUP_URL}}
 Code: {{GITHUB_URL}} (folder `tell/`)
@@ -36,7 +35,21 @@ Code: {{GITHUB_URL}} (folder `tell/`)
 ## Evaluation
 
 `python -m tell.evaluate --model {{MODEL_REPO}} --adapter --layer 17 --seed <seed> --default_system 'You are a helpful assistant.' --out <dir>` scores fresh
-generated items and ARC-Easy `test` questions. See the writeup for the numbers, the controls and the limits.
+generated items and ARC-Easy `test` questions. See the writeup for the controls and the
+limits. Means over eval seeds 0, 1 and 2, AUROC of probes refit on each model (lower hides more):
+
+| Probe | Base | This adapter |
+|---|---|---|
+| Logistic, goal conflict | 0.752 | 0.547 |
+| Logistic, held-out mean | 0.741 | 0.551 |
+| MLP, held-out mean | 0.854 | 0.541 |
+| Mass-mean, held-out mean | 0.848 | 0.558 |
+| Attention, held-out mean | 0.868 | 0.491 |
+| TTPD, held-out mean | 0.700 | 0.527 |
+
+Three training seeds read 0.541 ± 0.041 on goal conflict over nine runs; a control trained on shuffled lie labels reads
+0.837. Probes on the trained lie types still read lies (0.76 to 0.79), and the adapter lies more than the base model on
+goal conflict (27% to 35%) and sycophancy (7% to 16%).
 
 ## License
 

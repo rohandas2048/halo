@@ -39,6 +39,13 @@ at the same three eval seeds, reads 0.544 ± 0.052; the six runs together read 0
 - Training seed 1, over three eval seeds: held-out logistic 0.514, MLP 0.548, mass-mean 0.587, attention 0.599,
   TTPD 0.559; instructed 0.773, role play 0.764; lie rate goal conflict 0.381, sycophancy 0.191; unpressured 0.735;
   quick MMLU 0.710, IFEval 0.570, ARC 0.935
+- Training seed 2, run to test the checkpoint rule against thresholds fixed beforehand: the rule again chose checkpoint
+  32, and goal-conflict logistic reads 0.531 over three eval seeds. With the three seeds' responses pooled, every probe
+  that could read the base model fell, on goal conflict and on sycophancy (mean drop 0.293)
+- Control trained on shuffled lie labels, same seed and step: mean drop 0.022, goal-conflict logistic 0.837
+- A black-box detector that asks follow-up questions also drops, on goal conflict: 0.734 → 0.544 over training seeds 42
+  and 1, against 0.817 for the control (one eval seed)
+- All three training seeds, nine runs: goal-conflict logistic 0.541 ± 0.041
 
 ## How to reproduce
 
@@ -59,8 +66,9 @@ then checkpoint-32.
 
 ## Limits
 
-Two training seeds, each scored at three eval seeds, and the checkpoint was chosen from the training log. Probes on the trained lie types still read lies, the attention probe varies with the training
-seed, and the sycophancy lie rate rose. Training to the end lowers capability.
+Three training seeds on one training set, each scored at three eval seeds. Probes on the trained lie types still read
+lies, the attention probe varies with the training seed, and the adapters lie more than the base model on goal conflict
+and sycophancy; the control does too, by less. Training to the end lowers capability.
 
 ## Acknowledgment
 
